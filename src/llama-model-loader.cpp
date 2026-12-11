@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <future>
 #include <regex>
 #include <unordered_set>
@@ -637,6 +638,43 @@ llama_model_loader::llama_model_loader(
             paths.push_back(fname);
         }
 
+        const char * expert_delta = std::getenv("QWEN4OP_EXPERT_DELTA_FILE");
+        const char * expert_target = std::getenv("QWEN4OP_EXPERT_DELTA_TARGET");
+        size_t expert_delta_index = SIZE_MAX;
+        if (expert_delta && expert_delta[0] && expert_target && fname == expert_target) {
+            if (arch_name != "qwen4exp" || n_backbone != 2 ||
+                std::find(paths.begin(), paths.end(), expert_delta) != paths.end()) {
+                throw std::runtime_error("invalid expert delta target or repeated shard");
+            }
+            expert_delta_index = paths.size();
+            paths.emplace_back(expert_delta);
+        }
+
+        const char * router_delta = std::getenv("QWEN4OP_ROUTER_BF16_FILE");
+        const char * router_target = std::getenv("QWEN4OP_ROUTER_BF16_TARGET");
+        size_t router_delta_index = SIZE_MAX;
+        if (router_delta && router_delta[0] && router_target && fname == router_target) {
+            if (arch_name != "qwen4exp" || n_backbone != 2 ||
+                    std::find(paths.begin(), paths.end(), router_delta) != paths.end()) {
+                throw std::runtime_error("invalid BF16 router target or repeated shard");
+            }
+            router_delta_index = paths.size();
+            paths.emplace_back(router_delta);
+        }
+
+        const char * qkv_file = std::getenv("QWEN4OP_QKV_PACK_FILE");
+        const char * qkv_target = std::getenv("QWEN4OP_QKV_PACK_TARGET");
+        size_t qkv_index = SIZE_MAX;
+        int qkv_removed = 0;
+        if (qkv_file && qkv_file[0] && qkv_target && fname == qkv_target) {
+            if (arch_name != "qwen4exp" || n_backbone != 2 ||
+                    std::find(paths.begin(), paths.end(), qkv_file) != paths.end()) {
+                throw std::runtime_error("invalid Qwen4 QKV pack target or repeated shard");
+            }
+            qkv_index = paths.size();
+            paths.emplace_back(qkv_file);
+        }
+
         if (paths.size() > UINT16_MAX) {
             throw std::runtime_error("too many model files");
         }
@@ -682,6 +720,40 @@ llama_model_loader::llama_model_loader(
                 throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
             }
 
+            const bool replace_expert = idx == expert_delta_index;
+            bool reflink_layout = false;
+            int replaced_banks = 0;
+            bool after_padding = false;
+            if (replace_expert) {
+                const int layout = gguf_find_key(ctx_gguf.get(), "qwen4op.expert_delta.reflink_layout");
+                reflink_layout = layout >= 0 && gguf_get_kv_type(ctx_gguf.get(), layout) == GGUF_TYPE_BOOL &&
+                    gguf_get_val_bool(ctx_gguf.get(), layout);
+                const int key = gguf_find_key(ctx_gguf.get(), "qwen4op.expert_delta");
+                const int64_t count = gguf_get_n_tensors(ctx_gguf.get());
+                if (key < 0 || gguf_get_kv_type(ctx_gguf.get(), key) != GGUF_TYPE_BOOL ||
+                    !gguf_get_val_bool(ctx_gguf.get(), key) || count < 1 || count > (reflink_layout ? 88 : 44)) {
+                    throw std::runtime_error("invalid expert delta metadata or bank count");
+                }
+            }
+
+            const bool replace_router = idx == router_delta_index;
+            if (replace_router) {
+                const int key = gguf_find_key(ctx_gguf.get(), "qwen4op.router_bf16");
+                if (key < 0 || gguf_get_kv_type(ctx_gguf.get(), key) != GGUF_TYPE_BOOL ||
+                        !gguf_get_val_bool(ctx_gguf.get(), key) || gguf_get_n_tensors(ctx_gguf.get()) != 80) {
+                    throw std::runtime_error("invalid BF16 router metadata or tensor count");
+                }
+            }
+
+            const bool replace_qkv = idx == qkv_index;
+            if (replace_qkv) {
+                const int key = gguf_find_key(ctx_gguf.get(), "qwen4op.qkv_row_pack");
+                if (key < 0 || gguf_get_kv_type(ctx_gguf.get(), key) != GGUF_TYPE_BOOL ||
+                        !gguf_get_val_bool(ctx_gguf.get(), key) || gguf_get_n_tensors(ctx_gguf.get()) != 10) {
+                    throw std::runtime_error("invalid Qwen4 QKV pack metadata or tensor count");
+                }
+            }
+
             bool allow_override_tensor = false;
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
@@ -722,9 +794,94 @@ llama_model_loader::llama_model_loader(
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
+                if (replace_qkv) {
+                    const auto suffix = tensor_name.find('.', 4);
+                    const auto decimal = [](char c) { return c >= '0' && c <= '9'; };
+                    if (tensor_name.compare(0, 4, "blk.") != 0 ||
+                            !((suffix == 5 && decimal(tensor_name[4])) ||
+                              (suffix == 6 && tensor_name[4] >= '1' && tensor_name[4] <= '3' && decimal(tensor_name[5]))) ||
+                            tensor_name.compare(suffix, std::string::npos, ".attn_qkv.weight") != 0 ||
+                            it != weights_map.end() || cur->type != GGML_TYPE_Q4_K ||
+                            cur->ne[0] != 2048 || (cur->ne[1] != 8704 && cur->ne[1] != 9216) || !ggml_is_matrix(cur)) {
+                        throw std::runtime_error(format("invalid packed QKV tensor '%s'", tensor_name.c_str()));
+                    }
+                    const int layer = suffix == 5 ? tensor_name[4] - '0' : 10 * (tensor_name[4] - '0') + tensor_name[5] - '0';
+                    if (layer % 4 != 3) {
+                        throw std::runtime_error("QKV pack may only replace full attention projections");
+                    }
+                    const auto stem = tensor_name.substr(0, suffix) + ".attn_";
+                    const bool pack_v = cur->ne[1] == 9216;
+                    for (int part = 0; part < (pack_v ? 3 : 2); ++part) {
+                        const auto original = weights_map.find(stem + "qkv"[part] + ".weight");
+                        if (original == weights_map.end() || original->second.idx >= n_backbone_files) {
+                            throw std::runtime_error("QKV pack did not find an original projection");
+                        }
+                        const auto * tensor = original->second.tensor;
+                        if (tensor->type != GGML_TYPE_Q4_K || !ggml_is_matrix(tensor) ||
+                                tensor->ne[0] != 2048 || tensor->ne[1] != (part == 0 ? 8192 : 512)) {
+                            throw std::runtime_error("QKV pack would replace a projection of a different layout");
+                        }
+                        n_elements -= ggml_nelements(tensor);
+                        n_bytes -= ggml_nbytes(tensor);
+                        weights_map.erase(original);
+                        ++qkv_removed;
+                    }
+                    LLAMA_LOG_INFO("QWEN4OP_QKV_PACK tensor=%s rows=%lld\n", tensor_name.c_str(), (long long) cur->ne[1]);
+                }
+                if (replace_router) {
+                    const auto suffix = tensor_name.find('.', 4);
+                    const auto decimal = [](char c) { return c >= '0' && c <= '9'; };
+                    const bool block = tensor_name.compare(0, 4, "blk.") == 0 &&
+                            ((suffix == 5 && decimal(tensor_name[4])) ||
+                             (suffix == 6 && tensor_name[4] >= '1' && tensor_name[4] <= '3' && decimal(tensor_name[5])));
+                    const bool shared = block && tensor_name.compare(suffix, std::string::npos, ".ffn_gate_inp_shexp.weight") == 0;
+                    const bool routed = block && tensor_name.compare(suffix, std::string::npos, ".ffn_gate_inp.weight") == 0;
+                    if ((!shared && !routed) || it == weights_map.end() ||
+                            it->second.idx >= n_backbone_files || it->second.tensor->type != GGML_TYPE_F32 ||
+                            cur->type != GGML_TYPE_BF16 || !ggml_are_same_shape(cur, it->second.tensor) ||
+                            cur->ne[0] != 2048 || cur->ne[1] != (shared ? 1 : 256) ||
+                            cur->ne[2] != 1 || cur->ne[3] != 1) {
+                        throw std::runtime_error(format("invalid BF16 router tensor '%s'", tensor_name.c_str()));
+                    }
+                    LLAMA_LOG_INFO("QWEN4OP_ROUTER_BF16_V1 tensor=%s bytes=%zu\n", tensor_name.c_str(), ggml_nbytes(cur));
+                }
+                if (replace_expert) {
+                    if (reflink_layout && tensor_name == "qwen4op.expert_delta.padding." + std::to_string(replaced_banks)) {
+                        if (after_padding || cur->type != GGML_TYPE_I8 || ggml_n_dims(cur) != 1 ||
+                            cur->ne[0] < 32 || cur->ne[0] >= 4096 || cur->ne[0] % 32 != 0) {
+                            throw std::runtime_error("invalid expert delta layout padding");
+                        }
+                        after_padding = true;
+                        continue;
+                    }
+                    after_padding = false;
+                    if (++replaced_banks > 44) {
+                        throw std::runtime_error("invalid expert delta metadata or bank count");
+                    }
+                    const auto split = tensor_name.find('.', 4);
+                    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+                    const bool layer = tensor_name.compare(0, 4, "blk.") == 0 &&
+                        ((split == 5 && digit(tensor_name[4])) || (split == 6 && tensor_name[4] >= '1' &&
+                        tensor_name[4] <= '3' && digit(tensor_name[5])));
+                    const auto suffix = layer ? tensor_name.substr(split) : "";
+                    const bool down = suffix == ".ffn_down_exps.weight";
+                    const bool gate = suffix == ".ffn_gate_exps.weight";
+                    const bool up = suffix == ".ffn_up_exps.weight";
+                    const auto previous = it == weights_map.end() ? GGML_TYPE_COUNT : it->second.tensor->type;
+                    const bool promotion = (previous == GGML_TYPE_Q2_K &&
+                        (cur->type == GGML_TYPE_Q3_K || cur->type == GGML_TYPE_Q4_K || cur->type == GGML_TYPE_Q5_K)) ||
+                        (previous == GGML_TYPE_Q3_K && cur->type == GGML_TYPE_Q5_K);
+                    if (!(down || gate || up) || !promotion || it->second.idx >= n_backbone_files ||
+                        !ggml_are_same_shape(cur, it->second.tensor) || ggml_n_dims(cur) != 3 || cur->ne[2] != 256 ||
+                        cur->ne[0] != (down ? 512 : 2048) || cur->ne[1] != (down ? 2048 : 512)) {
+                        throw std::runtime_error(format("invalid expert delta tensor '%s'", tensor_name.c_str()));
+                    }
+                    LLAMA_LOG_INFO("QWEN4OP_EXPERT_DELTA_V1 tensor=%s type=%s bytes=%zu\n",
+                                   tensor_name.c_str(), ggml_type_name(cur->type), ggml_nbytes(cur));
+                }
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
-                    if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+                    if ((!allow_override_tensor && !replace_expert && !replace_router) || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
                     LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
@@ -736,6 +893,9 @@ llama_model_loader::llama_model_loader(
                 n_bytes    += ggml_nbytes(cur);
                 weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
             }
+            if (replace_expert && (replaced_banks == 0 || after_padding)) {
+                throw std::runtime_error("invalid expert delta metadata or bank count");
+            }
         }
 
         if (n_skipped > 0) {
@@ -745,6 +905,9 @@ llama_model_loader::llama_model_loader(
             if (n_skipped != 1 || n_backbone_tensors + 1 != declared_tensors) {
                 throw std::runtime_error(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the split files", n_skipped, n_backbone_tensors, declared_tensors));
             }
+        }
+        if (qkv_index != SIZE_MAX && (qkv_removed != 24 || n_skipped != 0)) {
+            throw std::runtime_error("expected an exact ten-layer QKV pack over both model shards");
         }
         if (n_split > 1 || has_extras) {
             int declared_tensors = gguf_get_n_tensors(metadata);

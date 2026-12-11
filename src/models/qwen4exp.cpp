@@ -324,7 +324,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         if (!hparams.is_recr(il)) {
             // full attention: wq holds [q|gate] interleaved per head
-            create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            const auto packed_name = tn(LLM_TENSOR_ATTN_QKV, "weight", il);
+            if (!(flags & TENSOR_SKIP) && ml.get_weight(packed_name.str().c_str()) &&
+                    !ml.get_weight(tn(LLM_TENSOR_ATTN_Q, "weight", il).str().c_str())) {
+                const auto * weight = ml.get_weight(packed_name.str().c_str())->tensor;
+                const int64_t qk = n_embd_head_k * n_head * 2 + n_embd_k_gqa;
+                if (weight->ne[1] != qk && weight->ne[1] != qk + n_embd_v_gqa) {
+                    throw std::runtime_error("invalid packed Q/K[/V] geometry in Qwen4");
+                }
+                layer.wqkv = create_tensor(packed_name, { n_embd, weight->ne[1] }, flags | TENSOR_SKIP_IF_VIRTUAL);
+                if (weight->ne[1] == qk) {
+                    layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", il), { n_embd, n_embd_v_gqa }, flags);
+                }
+            } else {
+                create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            }
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_embd_head_k * n_head, n_embd }, flags);
 
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
@@ -1285,36 +1299,76 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool kv_only = qsa && il == (int) hparams.n_layer() && qwen4_mtp_cache_only(cparams, n_outputs);
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, kv_only ? nullptr : &sel_rows, il) : nullptr;
 
-    // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+    const auto & layer = model.layers[il];
+    const auto * packed = layer.wqkv && !layer.wq ? layer.wqkv : nullptr;
+    const int64_t q_rows = n_embd_head * 2 * n_head;
+    const int64_t kv_rows = n_embd_head * n_head_kv;
+    static const bool narrow = std::getenv("QWEN4OP_QKV_NARROW") != nullptr;
+    const bool fused = packed && narrow && !kv_only && n_tokens <= 2;
+    ggml_tensor * Qcur_full;
+    ggml_tensor * Kcur;
+    ggml_tensor * Vcur;
+    if (packed) {
+        if (loras && !loras->empty()) {
+            throw std::runtime_error("packed Qwen4 QKV requires an unadapted graph");
+        }
+        auto * weight = layer.wqkv;
+        const auto project_view = [&](int64_t rows, int64_t start) {
+            auto * view = ggml_view_2d(ctx0, weight, weight->ne[0], rows, weight->nb[1], start * weight->nb[1]);
+            return build_lora_mm(view, cur);
+        };
+        if (fused) {
+            auto * out = build_lora_mm(weight, cur);
+            const auto view = [&](int64_t rows, int64_t start) {
+                return ggml_view_2d(ctx0, out, rows, n_tokens, out->nb[1], ggml_row_size(out->type, start));
+            };
+            Qcur_full = view(q_rows, 0);
+            Kcur = view(kv_rows, q_rows);
+            Vcur = layer.wv ? build_lora_mm(layer.wv, cur) : view(kv_rows, q_rows + kv_rows);
+        } else {
+            Qcur_full = project_view(q_rows, 0);
+            Kcur = project_view(kv_rows, q_rows);
+            Vcur = layer.wv ? build_lora_mm(layer.wv, cur) : project_view(kv_rows, q_rows + kv_rows);
+        }
+        static thread_local bool seen[2] = {};
+        if (!seen[fused]) {
+            LLAMA_LOG_INFO("QWEN4OP_QKV_PROJECTION fused=%d positions=%lld\n", (int) fused, (long long) n_tokens);
+            seen[fused] = true;
+        }
+    } else {
+        Qcur_full = build_lora_mm(layer.wq, cur);
+        Kcur = build_lora_mm(layer.wk, cur);
+        Vcur = build_lora_mm(layer.wv, cur);
+    }
     cb(Qcur_full, "Qcur_full", il);
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
+        Qcur_full->nb[1], 0);
     cb(Qcur, "Qcur_reshaped", il);
 
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
     cb(Kcur, "Kcur", il);
-
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
     cb(Vcur, "Vcur", il);
 
-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    const auto split_heads = [&](ggml_tensor * values) {
+        return ggml_view_3d(ctx0, values, n_embd_head, n_head_kv, n_tokens,
+                            ggml_row_size(values->type, n_embd_head), values->nb[1], 0);
+    };
+    Kcur = fused ? split_heads(Kcur) : ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+        Qcur_full->nb[1],
         ggml_element_size(Qcur_full) * n_embd_head);
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+    Vcur = fused ? split_heads(Vcur) : ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
     Qcur = build_rope(Qcur, inp_pos, il);
@@ -1505,6 +1559,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+    static const bool stored_bf16_router = [] {
+        const char * shard = std::getenv("QWEN4OP_ROUTER_BF16_FILE");
+        return shard && shard[0] != '\0';
+    }();
+    const auto router = [&](ggml_tensor * weight) {
+        if (!weight || !stored_bf16_router || weight->type != GGML_TYPE_BF16 || ggml_nrows(cur) <= 3) {
+            return weight;
+        }
+        if (loras && !loras->empty()) {
+            throw std::runtime_error("The BF16 router experiment requires an unadapted Qwen4 graph");
+        }
+        // Prefill uses the baseline F32 matmul, including the F32 activations.
+        // Each expanded router is temporary and lives only until its projection.
+        return ggml_cast(ctx0, weight, GGML_TYPE_F32);
+    };
+
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -1518,7 +1588,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
+            router(model.layers[il].ffn_gate_inp),
             model.layers[il].ffn_up_exps,
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
@@ -1542,7 +1612,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        ggml_tensor * shared_gate = build_lora_mm(router(model.layers[il].ffn_gate_inp_shexp), cur);
         cb(shared_gate, "shared_expert_gate", il);
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);

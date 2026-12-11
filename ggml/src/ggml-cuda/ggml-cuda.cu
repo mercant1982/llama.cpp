@@ -2246,7 +2246,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
+    static const bool stored_bf16_router = [] {
+        const char * shard = std::getenv("QWEN4OP_ROUTER_BF16_FILE");
+        return shard && shard[0] != '\0';
+    }();
+    const char * name = ggml_get_name(src0);
+    const bool router_mmvf = stored_bf16_router && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+        src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && ne00 == 2048 && ne11 >= 1 && ne11 <= 3 &&
+        (ne01 == 1 || ne01 == 256) && ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        std::strncmp(name, "blk.", 4) == 0 &&
+        (std::strstr(name, ".ffn_gate_inp.weight") || std::strstr(name, ".ffn_gate_inp_shexp.weight"));
+    if (router_mmvf) {
+        static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_ROUTER_BF16_MMVF_V1\n"); return true; }();
+        GGML_UNUSED(logged);
+    }
+    if (router_mmvf || ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
