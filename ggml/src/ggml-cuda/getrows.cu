@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
@@ -441,6 +443,22 @@ void get_rows_cuda(
     }
 }
 
+template<int width>
+static __global__ void qwen4op_gather_narrow(
+        const float * GGML_CUDA_RESTRICT src,
+        const int32_t * GGML_CUDA_RESTRICT index,
+        float * GGML_CUDA_RESTRICT dst, int rows) {
+    ggml_cuda_pdl_sync();
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows) {
+        const int source = index[row] * width;
+#pragma unroll
+        for (int col = 0; col < width; ++col) {
+            dst[row * width + col] = src[source + col];
+        }
+    }
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -455,6 +473,31 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+
+    static const bool narrow_enabled = [] {
+        const char * flag = std::getenv("QWEN4OP_GATHER_NARROW");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (narrow_enabled && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        (ne00 == 1 || ne00 == 2 || ne00 == 4) &&
+        ne01 <= 1048576 && ne10 >= 4096 && ne10 <= 1048576 && ne11 == 1 && ne12 == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const int n = static_cast<int>(ne10);
+        constexpr int threads = 128;
+        const ggml_cuda_kernel_launch_params params(dim3((n + threads - 1) / threads), dim3(threads), 0, stream);
+        const auto * a = static_cast<const float *>(src0->data);
+        const auto * ids = static_cast<const int32_t *>(src1->data);
+        auto * out = static_cast<float *>(dst->data);
+        if (ne00 == 1) {
+            ggml_cuda_kernel_launch(qwen4op_gather_narrow<1>, params, a, ids, out, n);
+        } else if (ne00 == 2) {
+            ggml_cuda_kernel_launch(qwen4op_gather_narrow<2>, params, a, ids, out, n);
+        } else {
+            ggml_cuda_kernel_launch(qwen4op_gather_narrow<4>, params, a, ids, out, n);
+        }
+        return;
+    }
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);

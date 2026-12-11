@@ -194,7 +194,62 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    int64_t output_rows = n_vocab;
+    if (map) {
+        // Only a standalone draft may propose a subset; the verifier retains every token.
+        if (!(trunk_flags & TENSOR_NOT_REQUIRED) || !ml.load_mtp || map->tensor->type != GGML_TYPE_I64 ||
+                map->tensor->ne[0] <= 0 || map->tensor->ne[0] >= n_vocab ||
+                !ggml_is_vector(map->tensor)) {
+            throw std::runtime_error("invalid vocabulary mapping for a standalone Qwen4 MTP draft");
+        }
+        output_rows = map->tensor->ne[0];
+        auto & file = *ml.files.at(map->idx);
+        const auto position = file.tell();
+        std::vector<int64_t> ids(output_rows);
+        file.seek(map->offs, SEEK_SET);
+        file.read_raw(ids.data(), ids.size() * sizeof(ids[0]));
+        file.seek(position, SEEK_SET);
+        if (ids.front() < 0 || ids.back() >= n_vocab ||
+                std::adjacent_find(ids.begin(), ids.end(), std::greater_equal<int64_t>()) != ids.end()) {
+            throw std::runtime_error("MTP token mapping must contain increasing IDs in the target vocabulary");
+        }
+        d2t = create_tensor(tn(LLM_TENSOR_D2T), { output_rows }, 0);
+    }
+    const auto * hot = ml.get_weight("output.hot.weight");
+    const auto * cold = ml.get_weight("output.cold.weight");
+    const auto * order = ml.get_weight("d2t.permutation");
+    if (hot || cold || order) {
+        if (!hot || !cold || !order || map || (trunk_flags & TENSOR_NOT_REQUIRED) ||
+                ml.get_weight("output.weight") ||
+                hot->tensor->type != GGML_TYPE_Q6_K || cold->tensor->type != GGML_TYPE_Q4_K ||
+                order->tensor->type != GGML_TYPE_I32 || !ggml_is_vector(order->tensor) ||
+                order->tensor->ne[0] != n_vocab || hot->tensor->ne[0] != n_embd ||
+                cold->tensor->ne[0] != n_embd || hot->tensor->ne[1] <= 0 ||
+                hot->tensor->ne[1] >= n_vocab || cold->tensor->ne[1] != n_vocab - hot->tensor->ne[1]) {
+            throw std::runtime_error("invalid full-vocabulary mixed Qwen4 projection");
+        }
+        auto & file = *ml.files.at(order->idx);
+        const auto position = file.tell();
+        std::vector<int32_t> ids(n_vocab);
+        file.seek(order->offs, SEEK_SET);
+        file.read_raw(ids.data(), ids.size() * sizeof(ids[0]));
+        file.seek(position, SEEK_SET);
+        std::vector<bool> seen(n_vocab, false);
+        for (const int32_t id : ids) {
+            if (id < 0 || id >= n_vocab || seen[id]) {
+                throw std::runtime_error("mixed Qwen4 projection requires a full vocabulary permutation");
+            }
+            seen[id] = true;
+        }
+
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "hot.weight"), { n_embd, hot->tensor->ne[1] }, 0);
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "cold.weight"), { n_embd, cold->tensor->ne[1] }, 0);
+        create_tensor(tn(LLM_TENSOR_D2T, "permutation"), { n_vocab }, 0);
+        LLAMA_LOG_INFO("%s: QWEN4OP_MIXED_HEAD active: %lld + %lld rows\n", __func__,
+                (long long) hot->tensor->ne[1], (long long) cold->tensor->ne[1]);
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, output_rows }, d2t ? 0 : TENSOR_NOT_REQUIRED);
+    }
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
@@ -585,7 +640,30 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (auto * order = const_cast<ggml_tensor *>(model.get_tensor("d2t.permutation"))) {
+        auto * hot = const_cast<ggml_tensor *>(model.get_tensor("output.hot.weight"));
+        GGML_ASSERT(hot && model.output && order->ne[0] == model.vocab.n_tokens());
+        auto * high = build_lora_mm(hot, cur);
+        auto * low  = build_lora_mm(model.output, cur);
+        auto * packed = ggml_concat(ctx0, high, low, 0);
+        const int64_t vocab = order->ne[0];
+        const int64_t cols = packed->ne[1];
+        if (cols <= 4) {
+            auto remap_column = [&](int64_t col) {
+                auto * view = ggml_view_2d(ctx0, packed, 1, vocab, sizeof(float), col * packed->nb[1]);
+                return ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, view, order), vocab, 1);
+            };
+            cur = remap_column(0);
+            for (int64_t col = 1; col < cols; ++col) {
+                cur = ggml_concat(ctx0, cur, remap_column(col), 1);
+            }
+        } else {
+            auto * reordered = ggml_get_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, packed)), order);
+            cur = ggml_cont(ctx0, ggml_transpose(ctx0, reordered));
+        }
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
