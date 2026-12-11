@@ -186,7 +186,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    // An external MTP shortlist may reference the target embeddings through ctx_other.
+    const auto * map = ml.get_weight("d2t");
+    const bool uses_target_embedding = map && ml.load_mtp && (trunk_flags & TENSOR_NOT_REQUIRED);
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
+            uses_target_embedding ? TENSOR_NOT_REQUIRED : 0);
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -708,7 +712,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        auto * weights = model.tok_embd;
+        if (weights == nullptr) {
+            GGML_ASSERT(cparams.ctx_other != nullptr);
+            weights = llama_get_model(cparams.ctx_other)->tok_embd;
+        }
+        tok_embd = ggml_get_rows(ctx0, weights, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -733,7 +742,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * inp_pos     = build_inp_pos();
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    static const bool global_mtp_hnorm = [] {
+        const char * flag = std::getenv("QWEN4OP_MTP_GLOBAL_HNORM");
+        const bool enabled = flag && std::string_view(flag) == "1";
+        LLAMA_LOG_INFO("QWEN4OP_MTP_HNORM mode=%s\n", enabled ? "global" : "grouped");
+        return enabled;
+    }();
+    ggml_tensor * h_norm;
+    if (global_mtp_hnorm) {
+        // Keep the stored gamma and apply the RMS across the full four-stream input.
+        auto * gamma = ggml_reshape_1d(ctx0, layer.nextn.hnorm, n_embd * hc);
+        h_norm = build_norm(h, gamma, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    } else {
+        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
@@ -777,6 +800,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);
+    if (model.d2t) {
+        const int64_t n_draft = cur->ne[0];
+        const int64_t n_output = cur->ne[1];
+        const int64_t n_vocab = model.vocab.n_tokens();
+        auto * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_output),
+                                 -std::numeric_limits<float>::infinity());
+        cur = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, cur, 1, n_draft, n_output),
+                            ggml_reshape_3d(ctx0, model.d2t, n_draft, 1, 1));
+        cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_output);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

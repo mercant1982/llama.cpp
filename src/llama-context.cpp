@@ -247,6 +247,18 @@ llama_context::llama_context(
         cparams.ctx_other = params.ctx_other;
     }
 
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.tok_embd == nullptr) {
+        const auto * target = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
+        if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.d2t == nullptr ||
+                target == nullptr || target->arch != LLM_ARCH_QWEN4EXP || target->tok_embd == nullptr ||
+                !ggml_is_matrix(target->tok_embd) || target->tok_embd->ne[0] != hparams.n_embd ||
+                target->tok_embd->ne[1] != model.vocab.n_tokens()) {
+            throw std::runtime_error("Qwen4 MTP requires matching target token embeddings");
+        }
+        cparams.ctx_other = params.ctx_other;
+        LLAMA_LOG_INFO("%s: Qwen4 MTP reusing target token_embd.weight\n", __func__);
+    }
+
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
         if (model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
