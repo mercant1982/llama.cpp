@@ -183,6 +183,30 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+static bool qwen4op_q8_shared_pair_matches(const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * glu, int device, bool runtime) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("QWEN4OP_Q8_SHARED_PAIR");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!enabled || cc != GGML_CUDA_CC_BLACKWELL || up->op != GGML_OP_MUL_MAT ||
+            gate->op != GGML_OP_MUL_MAT || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
+            !ggml_cuda_should_fuse_mul_mat(up, gate, glu) || ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0)) {
+        return false;
+    }
+    const auto * w = up->src[0];
+    const auto * x = up->src[1];
+    return w->type == GGML_TYPE_Q8_0 && w->ne[0] == 2048 && w->ne[1] == 512 && ggml_is_matrix(w) &&
+           ggml_is_contiguous(w) && !w->view_src && !gate->src[0]->view_src &&
+           x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && ggml_is_contiguous(x) &&
+           glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
+           (!runtime || (x->ne[1] == 2 && ggml_cuda_should_use_mmvq(w->type, cc, x->ne[1]) &&
+                        !ggml_cuda_should_use_mmq_few(w, x, nullptr, up, cc) &&
+                        !ggml_cuda_should_use_mmq_few(gate->src[0], x, nullptr, gate, cc)));
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -3208,7 +3232,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            const bool shared_pair = qwen4op_q8_shared_pair_matches(up, gate, glu, cuda_ctx->device, true);
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) || shared_pair) {
+                if (shared_pair) {
+                    static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_Q8_SHARED_PAIR_ACTIVE\n"); return true; }();
+                    (void) logged;
+                }
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -3440,7 +3469,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       qwen4op_q8_shared_pair_matches(up, gate, glu, cuda_ctx->device, false))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;

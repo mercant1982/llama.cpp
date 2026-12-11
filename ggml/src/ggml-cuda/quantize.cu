@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include <cstring>
 #include "convert.cuh"
 #include <cstdint>
 
@@ -657,9 +658,26 @@ static void quantize_row_q8_1_cuda(
 
     const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
 
-    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    int threads = CUDA_QUANTIZE_BLOCK_SIZE;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<src_t, float>) {
+        static const int small_cta = [] {
+            const char * flag = std::getenv("QWEN4OP_Q8_1_CTA");
+            if (!flag) return CUDA_QUANTIZE_BLOCK_SIZE;
+            if (std::strcmp(flag, "32") == 0) return 32;
+            if (std::strcmp(flag, "64") == 0) return 64;
+            if (std::strcmp(flag, "128") == 0) return 128;
+            return CUDA_QUANTIZE_BLOCK_SIZE;
+        }();
+        if (small_cta != CUDA_QUANTIZE_BLOCK_SIZE && ne0 >= 512 && ne0 <= 4096 && ne1*ne2*ne3 <= 16) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) threads = small_cta;
+        }
+    }
+#endif
+    const int64_t block_num_x = (ne0 + threads - 1) / threads;
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
-    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    const dim3 block_size(threads, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
     ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
 }

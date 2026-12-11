@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -928,13 +929,17 @@ static __global__ void mul_mat_vec_q(
                     if constexpr (type == GGML_TYPE_NVFP4) {
                         result *= x_scales;
                     }
-                    result += x_biases[j];
+                    if (ncols_dst != 2 || type != GGML_TYPE_Q8_0 || use_bias) {
+                        result += x_biases[j];
+                    }
                     if (use_gate) {
                         float gate_value = tmp_gate[j][i];
                         if constexpr (type == GGML_TYPE_NVFP4) {
                             gate_value *= gate_scales;
                         }
-                        gate_value += gate_biases[j];
+                        if (ncols_dst != 2 || type != GGML_TYPE_Q8_0 || use_gate_bias) {
+                            gate_value += gate_biases[j];
+                        }
                         switch (active_glu) {
                             case GGML_GLU_OP_SWIGLU:
                                 result *= ggml_cuda_op_silu_single(gate_value);
@@ -1149,7 +1154,7 @@ static void mul_mat_vec_q_switch_fusion(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
-    if constexpr (c_ncols_dst == 1) {
+    if constexpr (c_ncols_dst == 1 || (c_ncols_dst == 2 && type == GGML_TYPE_Q8_0)) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
@@ -1169,6 +1174,9 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
+#include "qwen4op-q2-subwarp-down.cuh"
+#include "qwen4op-q3-subwarp-down.cuh"
+
 template <ggml_type type>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1178,28 +1186,96 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    auto launch = [&](auto rows) {
+        constexpr int rows_per_block = decltype(rows)::value;
+        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+        const dim3 block_dims(warp_size, ncols_dst);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+        const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
-    if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
-    } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        if (has_fusion) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
+    };
+
+    if constexpr (type == GGML_TYPE_Q2_K) {
+        const bool qwen_shape = (ncols_x == 2048 && nrows_x == 512) || (ncols_x == 512 && nrows_x == 2048);
+        if (ncols_dst == 2 && nchannels_dst == 8 && qwen_shape && !fusion.shared_up &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL) {
+            static const char rows = [] {
+                const char * flag = std::getenv("QWEN4OP_Q2_MOE_ROWS");
+                return flag && flag[0] != '\0' && flag[1] == '\0' ? flag[0] : '2';
+            }();
+            static const bool q2_subwarp = [] {
+                const char * flag = std::getenv("QWEN4OP_Q2_MOE_SUBWARP");
+                return flag && flag[0] == '1' && flag[1] == '\0';
+            }();
+            if (q2_subwarp && warp_size == 32 && ncols_x == 512 && nrows_x == 2048 &&
+                (rows == '4' || rows == '8') && !fusion.gate && !fusion.x_bias &&
+                !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_gate) {
+                auto run_subwarp = [&](auto tile) {
+                    constexpr int row_tile = decltype(tile)::value;
+                    const dim3 grid(nrows_x / row_tile, nchannels_dst);
+                    const dim3 block(32, ncols_dst);
+                    const auto launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+                    ggml_cuda_kernel_launch(qwen4op_q2_down_subwarp<row_tile>, launch_params,
+                        vx, vy, ids, dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                        stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+                };
+                static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_Q2_MOE_SUBWARP_DOWN\n"); return true; }();
+                (void) logged;
+                if (rows == '4') {
+                    run_subwarp(std::integral_constant<int, 4>{});
+                } else {
+                    run_subwarp(std::integral_constant<int, 8>{});
+                }
+                return;
+            }
+            switch (rows) {
+                case '1': launch(std::integral_constant<int, 1>{}); return;
+                case '4': launch(std::integral_constant<int, 4>{}); return;
+                case '8': launch(std::integral_constant<int, 8>{}); return;
+                default: break;
+            }
+        }
     }
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        static const bool q3_subwarp = [] {
+            const char * flag = std::getenv("QWEN4OP_Q3_MOE_SUBWARP");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        if (q3_subwarp && warp_size == 32 && ncols_dst == 2 && nchannels_dst == 8 &&
+            ncols_x == 512 && nrows_x == 2048 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL &&
+            !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale &&
+            !fusion.gate_scale && !fusion.shared_gate && !fusion.shared_up) {
+            // Q3_K has the same 512-wide partial-warp geometry as Q2_K.
+            constexpr int rows = 4;
+            const dim3 grid(nrows_x / rows, nchannels_dst);
+            const dim3 block(32, ncols_dst);
+            const auto launch = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(qwen4op_q3_down_subwarp<rows>, launch,
+                vx, vy, ids, dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+            static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_Q3_MOE_SUBWARP_DOWN\n"); return true; }();
+            (void) logged;
+            return;
+        }
+    }
+    launch(std::integral_constant<int, 2>{});
 }
 
 template <ggml_type type>
@@ -1576,7 +1652,10 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || dst->ne[1] == 1);
+        const bool shared_pair = src0->type == GGML_TYPE_Q8_0 && ne00 == 2048 && ne01 == 512 &&
+                ne1 == 2 && fusion->gate && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale &&
+                !fusion->gate_scale && !fusion->shared_up && fusion->glu_op == GGML_GLU_OP_SWIGLU;
+        GGML_ASSERT(ids || dst->ne[1] == 1 || shared_pair);
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);

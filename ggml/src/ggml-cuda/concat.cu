@@ -1,4 +1,5 @@
 #include "concat.cuh"
+#include "qwen4op_concat_wide_rows.inc"
 
 #include <stdint.h>
 
@@ -231,6 +232,11 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        if (qwen4op_concat_wide_rows(src0, src1, dst, dim, stream)) {
+            return;
+        }
+    }
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         const T * src0_d = (const T *) src0->data;
         const T * src1_d = (const T *) src1->data;
