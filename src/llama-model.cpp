@@ -41,6 +41,37 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool qwen4op_ple_span_resident(const void * data, size_t size, int fd, const char * owner_file) {
+    if (!data || size == 0 || !owner_file || owner_file[0] != '/' || fd < 0) {
+        return false;
+    }
+    struct stat loaded{}, expected{};
+    if (fstat(fd, &loaded) != 0 || stat(owner_file, &expected) != 0 || !S_ISREG(loaded.st_mode) ||
+            loaded.st_dev != expected.st_dev || loaded.st_ino != expected.st_ino) {
+        return false;
+    }
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return false;
+    }
+    const size_t page = static_cast<size_t>(page_size);
+    const auto address = reinterpret_cast<uintptr_t>(data);
+    const size_t displacement = address % page;
+    if (size > SIZE_MAX - displacement) {
+        return false;
+    }
+    const size_t span = size + displacement;
+    std::vector<unsigned char> resident(1 + (span - 1) / page);
+    return mincore(reinterpret_cast<void *>(address - displacement), span, resident.data()) == 0 &&
+           std::all_of(resident.begin(), resident.end(), [](unsigned char p) { return p & 1; });
+}
+#endif
+
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
         case LLM_ARCH_CLIP:
@@ -2153,6 +2184,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+#if defined(__linux__)
+    // This path is supplied by the controller only for a verified external RAM keeper.
+    if (const char * owner_file = std::getenv("QWEN4OP_PLE_RESIDENT_FILE")) {
+        auto * table = per_layer_tok_embd;
+        if (arch == LLM_ARCH_QWEN4EXP && table && table->buffer && table->type == GGML_TYPE_Q5_0 &&
+                can_prefetch.count(table) && ggml_backend_buffer_is_host(table->buffer)) {
+            const auto * weight = ml.get_weight(ggml_get_name(table));
+            if (weight && qwen4op_ple_span_resident(table->data, ggml_nbytes(table),
+                            ml.files.at(weight->idx)->file_id(), owner_file)) {
+                can_prefetch.erase(table);
+                LLAMA_LOG_INFO("%s: QWEN4OP_PLE_PREFETCH mode=skip-resident\n", __func__);
+            } else {
+                LLAMA_LOG_INFO("%s: QWEN4OP_PLE_PREFETCH mode=keep-prefetch\n", __func__);
+            }
+        }
+    }
+#endif
 
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
