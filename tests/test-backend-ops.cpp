@@ -16219,6 +16219,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
 
+    test_cases.emplace_back(new test_ssm_conv_state(8192, 2, 1, true, true));
+    test_cases.emplace_back(new test_ssm_conv_state(8192, 2, 1, true, false));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 2, 1, true, true, true));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 2, 1, true, false, true));
+
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -1932,6 +1933,16 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
 
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
+static bool qwen4op_gdn_fusion_switch(int device, bool prologue) {
+    static const auto enabled = [](const char * name) {
+        const char * value = std::getenv(name);
+        return value && value[0] == '1' && value[1] == '\0';
+    };
+    static const bool conv_enabled = enabled("QWEN4OP_GDN_FUSE_CONV");
+    static const bool prologue_enabled = enabled("QWEN4OP_GDN_FUSE_PROLOGUE");
+    return (prologue ? prologue_enabled : conv_enabled) && ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL;
+}
+
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
@@ -2452,20 +2463,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    if (node->op == GGML_OP_GET_ROWS) {
+    if (node->op == GGML_OP_GET_ROWS && qwen4op_gdn_fusion_switch(cuda_ctx->device, false)) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_PR33868_CONV_REPLAY\n"); return true; }();
+            (void) logged;
             return n;
         }
     }
 
-    if (node->op == GGML_OP_CONCAT) {
+    if (node->op == GGML_OP_CONCAT && qwen4op_gdn_fusion_switch(cuda_ctx->device, false)) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
+            static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_PR33868_CONV_STATE\n"); return true; }();
+            (void) logged;
             return n;
         }
     }
 
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (node->op == GGML_OP_RMS_NORM && qwen4op_gdn_fusion_switch(cuda_ctx->device, true)) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_PR33868_PROLOGUE\n"); return true; }();
+            (void) logged;
             return n;
         }
     }
@@ -3008,8 +3025,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
-        ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        if (qwen4op_gdn_fusion_switch(cuda_ctx->device, false)) {
+            ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
+        }
+        if (qwen4op_gdn_fusion_switch(cuda_ctx->device, true)) {
+            ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
