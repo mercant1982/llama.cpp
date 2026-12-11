@@ -1,3 +1,6 @@
+#include "qwen4op_nvfp4_prefill_select.h"
+#include <atomic>
+#include <cstdlib>
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
@@ -243,7 +246,30 @@ void ggml_cuda_mul_mat_q(
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
     // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+    // Keep decode and the other projections on the configured precision. This is
+    // an opt-in sensitivity screen for named expert banks on Blackwell.
+    static const uint64_t qwen4op_a4_layers = [] {
+        const char * value = std::getenv("QWEN4OP_NVFP4_PREFILL_A4_LAYERS");
+        uint64_t mask = 0;
+        if (value && !qwen4op_nvfp4_prefill::parse_mask(value, mask)) {
+            GGML_ABORT("QWEN4OP_NVFP4_PREFILL_A4_LAYERS must be a hexadecimal layer mask");
+        }
+        return mask;
+    }();
+    const int qwen4op_a4_layer = qwen4op_a4_layers && ids && ne12 >= 128 && ne00 == 2048 &&
+            ne01 == 512 && ne02 == 256 && src0->type == GGML_TYPE_NVFP4 && blackwell_mma_available(cc)
+            ? qwen4op_nvfp4_prefill::selected_layer(qwen4op_a4_layers, src0->name, gate ? gate->name : nullptr)
+            : -1;
+    if (qwen4op_a4_layer >= 0) {
+        static std::atomic<uint64_t> logged(0);
+        const uint64_t bit = uint64_t{1} << qwen4op_a4_layer;
+        if (!(logged.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+            GGML_LOG_INFO("QWEN4OP_NVFP4_PREFILL_A4 layer=%d tokens=%lld fused=%d\n",
+                          qwen4op_a4_layer, static_cast<long long>(ne12), gate != nullptr);
+        }
+    }
+    const ggml_prec prec_src1 = qwen4op_a4_layer >= 0 ? GGML_PREC_Q4 :
+            ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
