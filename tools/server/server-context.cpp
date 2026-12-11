@@ -309,6 +309,7 @@ struct server_slot {
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
+    bool spec_prompt_text_only = false;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
@@ -442,6 +443,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_prompt_text_only = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1048,6 +1050,19 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 
 struct server_context_impl {
+    const bool qwen4op_spec_prompt_view = [] {
+        const char * flag = std::getenv("QWEN4OP_SPEC_PROMPT_VIEW");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    const bool qwen4op_spec_prompt_timing = [] {
+        const char * flag = std::getenv("QWEN4OP_SPEC_PROMPT_TIMING");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    uint64_t qwen4op_spec_prompt_rounds = 0;
+    uint64_t qwen4op_spec_prompt_copies = 0;
+    uint64_t qwen4op_spec_prompt_tokens = 0;
+    int64_t qwen4op_spec_prompt_us = 0;
+
     friend struct server_context;
 
 public:
@@ -1088,6 +1103,12 @@ public:
     }
 
     ~server_context_impl() {
+        if (qwen4op_spec_prompt_timing) {
+            SRV_INF("QWEN4OP_SPEC_PROMPT_VIEW active=%d rounds=%" PRIu64 " copies=%" PRIu64
+                    " tokens=%" PRIu64 " select_us=%" PRId64 "\n",
+                    int(qwen4op_spec_prompt_view), qwen4op_spec_prompt_rounds, qwen4op_spec_prompt_copies,
+                    qwen4op_spec_prompt_tokens, qwen4op_spec_prompt_us);
+        }
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -3886,7 +3907,22 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        const int64_t prompt_started = qwen4op_spec_prompt_timing ? ggml_time_us() : 0;
+                        const bool borrow_prompt = qwen4op_spec_prompt_view && slot.spec_prompt_text_only &&
+                            !slot.prompt.tokens.has_mtmd;
+                        const llama_tokens * current_prompt;
+                        if (borrow_prompt) {
+                            current_prompt = &slot.prompt.tokens.get_tokens();
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            current_prompt = &slot.spec_prompt;
+                        }
+                        if (qwen4op_spec_prompt_timing) {
+                            qwen4op_spec_prompt_us += ggml_time_us() - prompt_started;
+                            ++qwen4op_spec_prompt_rounds;
+                            qwen4op_spec_prompt_copies += !borrow_prompt;
+                            qwen4op_spec_prompt_tokens += current_prompt->size();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3895,7 +3931,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ current_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -3910,9 +3946,14 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            // While yielding, the worker can inspect metrics and slots. Prompt
+            // mutations resume only after the synchronous draft call returns.
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            for (const server_slot * slot : drafting) {
+                common_speculative_get_draft_params(spec.get(), slot->id).prompt = nullptr;
+            }
         }
 
         // make checkpoints if needed
@@ -4836,7 +4877,9 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    const llama_tokens prompt_text = slot.prompt.tokens.get_text_tokens();
+                    slot.spec_prompt_text_only = !slot.prompt.tokens.has_mtmd && prompt_text.size() == slot.prompt.tokens.size();
+                    common_speculative_begin(spec.get(), slot.id, prompt_text);
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
