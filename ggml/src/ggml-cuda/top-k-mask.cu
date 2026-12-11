@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
@@ -302,6 +304,99 @@ static __global__ void top_k_rows_grouped_kernel(
     }
 }
 
+#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
+
+// A group has at most 4096 selections. Sort that list instead of sweeping all context pools.
+template <typename T>
+static __global__ void qwen4op_qsa_sparse_union(
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        int n_res, int n_tokens, int n_kv, int n_pick,
+        size_t sd1, size_t sk1, size_t ss1, size_t sb1, size_t se1) {
+    constexpr int threads = 256;
+    constexpr int per_thread = 16;
+    constexpr int queries = 8;
+    constexpr int top = 512;
+    constexpr int capacity = queries * top;
+    constexpr uint32_t invalid = (1u << 22) - 1;
+    using Sort = cub::BlockRadixSort<uint32_t, threads, per_thread>;
+    using Scan = cub::BlockScan<int, threads>;
+    __shared__ union {
+        typename Sort::TempStorage sort;
+        typename Scan::TempStorage scan;
+    } scratch;
+    __shared__ uint32_t shared_keys[capacity];
+
+    ggml_cuda_pdl_lc();
+    const int group = blockIdx.x;
+    const int first = group * queries;
+    ggml_cuda_pdl_sync();
+
+    uint32_t keys[per_thread];
+    // Load in stripes so each warp reads a contiguous row of top-k IDs.
+    for (int i = 0; i < per_thread; ++i) {
+        const int k = i * threads + threadIdx.x;
+        const int j = k / top;
+        uint32_t key = invalid;
+        if (first + j < n_tokens) {
+            const int32_t pick = top_k[(first + j) * sk1 + k % top];
+            if (pick >= 0 && pick < n_pick && score[(first + j) * ss1 + pick] > -INFINITY) {
+                key = (uint32_t(pick) << 3) | j;
+            }
+        }
+        keys[i] = key;
+    }
+    Sort(scratch.sort).Sort(keys, 0, 22);
+    __syncthreads();
+    for (int i = 0; i < per_thread; ++i) {
+        shared_keys[threadIdx.x * per_thread + i] = keys[i];
+    }
+    __syncthreads();
+
+    int leaders[per_thread];
+    int ranks[per_thread];
+    for (int i = 0; i < per_thread; ++i) {
+        const int k = threadIdx.x * per_thread + i;
+        leaders[i] = keys[i] != invalid && (k == 0 || (shared_keys[k - 1] >> 3) != (keys[i] >> 3));
+    }
+    int unique;
+    Scan(scratch.scan).ExclusiveSum(leaders, ranks, unique);
+
+    const auto emit = [&](int e, int32_t cell, uint32_t mask) {
+        cell = cell >= 0 && cell < n_kv ? cell : -1;
+        if constexpr (std::is_same_v<T, int32_t>) {
+            dst[group * sd1 + e] = cell;
+        } else {
+            for (int j = 0; j < queries; ++j) {
+                dst[(first + j) * sd1 + e] =
+                    ggml_cuda_cast<T>(cell >= 0 && ((mask >> j) & 1u) ? 0.0f : -INFINITY);
+            }
+        }
+    };
+    for (int i = 0; i < per_thread; ++i) {
+        if (!leaders[i]) {
+            continue;
+        }
+        const uint32_t pick = keys[i] >> 3;
+        uint32_t mask = 0;
+        for (int k = threadIdx.x * per_thread + i; k < capacity && (shared_keys[k] >> 3) == pick; ++k) {
+            mask |= 1u << (shared_keys[k] & 7);
+        }
+        for (int offset = 0; offset < 4; ++offset) {
+            emit(ranks[i] * 4 + offset, blocks[pick * sb1 + offset], mask);
+        }
+    }
+    for (int k = threadIdx.x; k < 3 * queries; k += threads) {
+        const int j = k / 3;
+        emit(unique * 4 + k, first + j < n_tokens ? extra[(first + j) * se1 + k % 3] : -1, 1u << j);
+    }
+    for (int e = unique * 4 + 3 * queries + threadIdx.x; e < n_res; e += threads) {
+        emit(e, -1, 0);
+    }
+}
+#endif
+
 template <typename T>
 static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * top_k  = dst->src[0];
@@ -318,6 +413,28 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
     GGML_ASSERT(n_groups <= INT_MAX);
+
+#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool sparse_union = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_SPARSE_UNION");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    if (sparse_union && blocks && score && extra && n_group == 8 &&
+            n_pick >= 16384 && n_pick <= 262144 && n_res <= INT_MAX && top_k->ne[1] <= INT_MAX &&
+            top_k->ne[0] == 512 && top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
+            blocks->ne[0] == 4 && extra->ne[0] == 3 &&
+            top_k->nb[0] == sizeof(int32_t) && blocks->nb[0] == sizeof(int32_t) &&
+            extra->nb[0] == sizeof(int32_t) && score->nb[0] == sizeof(float)) {
+        const auto launch = ggml_cuda_kernel_launch_params(dim3(n_groups), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(qwen4op_qsa_sparse_union<T>, launch,
+            (const int32_t *) top_k->data, (const float *) score->data,
+            (const int32_t *) blocks->data, (const int32_t *) extra->data, (T *) dst->data,
+            int(n_res), int(top_k->ne[1]), n_kv, int(n_pick), dst->nb[1] / sizeof(T),
+            top_k->nb[1] / sizeof(int32_t), score->nb[1] / sizeof(float),
+            blocks->nb[1] / sizeof(int32_t), extra->nb[1] / sizeof(int32_t));
+        return;
+    }
+#endif
 
     ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_groups*n_pick);
 
@@ -343,6 +460,52 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
+#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cub/block/block_radix_sort.cuh>
+
+template <typename T, int top>
+static __global__ void qwen4op_qsa_canonical_rows(
+        const int32_t * picks, const float * score, const int32_t * blocks,
+        const int32_t * extra, T * dst, int n_pick, int n_kv, int n_res,
+        size_t sk1, size_t ss1, size_t sb1, size_t se1, size_t sd1, int invalid, int bits) {
+    constexpr int threads = 128;
+    constexpr int per_thread = top / threads;
+    using sorter = cub::BlockRadixSort<int32_t, threads, per_thread>;
+    __shared__ typename sorter::TempStorage storage;
+
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    ggml_cuda_pdl_sync();
+
+    int32_t keys[per_thread];
+    for (int i = 0; i < per_thread; ++i) {
+        const int pick = picks[row * sk1 + i * threads + threadIdx.x];
+        keys[i] = pick >= 0 && pick < n_pick && score[row * ss1 + pick] > -INFINITY ? pick : invalid;
+    }
+
+    // Only the ID order changes. Invalid or invisible picks sort behind the selected pools.
+    sorter(storage).SortBlockedToStriped(keys, 0, bits);
+    const auto emit = [&](int offset, int32_t value) {
+        const int32_t cell = value >= 0 && value < n_kv ? value : -1;
+        if constexpr (std::is_same_v<T, int32_t>) {
+            dst[row * sd1 + offset] = cell;
+        } else {
+            dst[row * sd1 + offset] = ggml_cuda_cast<T>(cell >= 0 ? 0.0f : -INFINITY);
+        }
+    };
+    for (int i = 0; i < per_thread; ++i) {
+        const int index = i * threads + threadIdx.x;
+        const int32_t key = keys[i];
+        for (int j = 0; j < 4; ++j) {
+            emit(index * 4 + j, key != invalid ? blocks[key * sb1 + j] : -1);
+        }
+    }
+    for (int e = threadIdx.x; e < n_res - top * 4; e += threads) {
+        emit(top * 4 + e, e < 3 ? extra[row * se1 + e] : -1);
+    }
+}
+#endif
+
 template <typename T>
 static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * top_k  = dst->src[0];
@@ -364,6 +527,54 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
+
+#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool canonical = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_CANONICAL_ROWS");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    constexpr char prefix[] = "indexer_top_k-";
+    const bool indexer = std::strncmp(top_k->name, prefix, sizeof(prefix) - 1) == 0;
+    const int64_t n_top = top_k->ne[0];
+    const int64_t queries = top_k->ne[1];
+    if (canonical && indexer && blocks && score && extra && (n_top == 256 || n_top == 512) &&
+            queries > 0 && queries <= 16 && n_pick <= (1 << 18) && n_pick >= n_top &&
+            n_res >= 4 * n_top + 3 && n_res <= 4 * n_top + 512 &&
+            blocks->ne[0] == 4 && extra->ne[0] == 3 && extra->ne[1] == queries &&
+            score->ne[0] == n_pick && score->ne[1] == queries && dst->ne[1] == queries &&
+            ggml_is_matrix(top_k) && ggml_is_matrix(score) && ggml_is_matrix(blocks) &&
+            ggml_is_matrix(extra) && ggml_is_matrix(dst) &&
+            top_k->nb[0] == si && score->nb[0] == sf && blocks->nb[0] == si && extra->nb[0] == si) {
+        static const bool reported = [] {
+            GGML_LOG_INFO("QWEN4OP_QSA_CANONICAL_ROWS_V1\n");
+            return true;
+        }();
+        (void) reported;
+        static const bool bounded = [] {
+            const char * flag = std::getenv("QWEN4OP_QSA_CANONICAL_BOUNDED");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        const int invalid = bounded ? int(n_pick) : 1 << 18;
+        int bits = 1;
+        for (int value = invalid; value > 1; value >>= 1) {
+            ++bits;
+        }
+        const auto params = ggml_cuda_kernel_launch_params(dim3(queries), dim3(128), 0, ctx.stream());
+        const auto launch = [&](auto width) {
+            ggml_cuda_kernel_launch(qwen4op_qsa_canonical_rows<T, decltype(width)::value>, params,
+                    (const int32_t *) top_k->data, (const float *) score->data,
+                    (const int32_t *) blocks->data, (const int32_t *) extra->data, (T *) dst->data,
+                    int(n_pick), n_kv, int(n_res), top_k->nb[1]/si, score->nb[1]/sf,
+                    blocks->nb[1]/si, extra->nb[1]/si, dst->nb[1]/sizeof(T), invalid, bits);
+        };
+        if (n_top == 512) {
+            launch(std::integral_constant<int, 512>{});
+        } else {
+            launch(std::integral_constant<int, 256>{});
+        }
+        return;
+    }
+#endif
 
     const int block_size = 256;
 

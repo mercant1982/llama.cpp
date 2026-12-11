@@ -1,3 +1,6 @@
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include "common.cuh"
 #include "lightning-indexer.cuh"
 #include "fattn-common.cuh"
@@ -332,7 +335,8 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS, int HEADS = LIGHTNING_INDEXER_TILE_HEADS_PER_PASS>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -345,11 +349,10 @@ static __global__ void lightning_indexer_kernel_tile(
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
-    constexpr int HEADS_PER_PASS    = N_HEAD < LIGHTNING_INDEXER_TILE_HEADS_PER_PASS ? N_HEAD : LIGHTNING_INDEXER_TILE_HEADS_PER_PASS;
+    constexpr int HEADS_PER_PASS    = N_HEAD < HEADS ? N_HEAD : HEADS;
 
     static_assert(THREADS_PER_BLOCK % TOKENS_PER_BLOCK == 0, "threads must cover the token tile");
     static_assert(K_VECS_PER_BLOCK % KEY_LANES == 0, "key lanes must cover the key tile");
@@ -549,6 +552,40 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int tile_variant = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_PREFILL_TILE");
+        if (flag && std::strcmp(flag, "16x64") == 0) { return 1; }
+        if (flag && std::strcmp(flag, "8x128") == 0) { return 2; }
+        if (flag && std::strcmp(flag, "16x32") == 0) { return 3; }
+        return 0;
+    }();
+    if (tile_variant && n_embd == 128 && n_head == 4 && n_batch >= 16 && k->type == GGML_TYPE_F32 &&
+            (cc == GGML_CUDA_CC_ADA_LOVELACE || cc >= GGML_CUDA_CC_BLACKWELL)) {
+        const auto launch = [&](auto q_tile, auto k_tile, auto heads) {
+            constexpr int Q_TILE = decltype(q_tile)::value;
+            constexpr int K_TILE = decltype(k_tile)::value;
+            constexpr int H_TILE = decltype(heads)::value;
+            const dim3 block(32, 8), grid((n_kv+K_TILE-1)/K_TILE, (n_batch+Q_TILE-1)/Q_TILE, n_stream);
+            lightning_indexer_kernel_tile<8, K_TILE, 128, 4, GGML_TYPE_F32, Q_TILE, H_TILE><<<grid,block,0,ctx.stream()>>>(
+                q_d,k_d,w_d,m_d,dst_d,n_stream,n_batch,n_kv,nb1,nb2,nb3,nbq1,nbq2,nbq3,nbk1,nbk2,nbk3,
+                nbw1,nbw2,nbw3,nbm1,nbm2,nbm3,nem3);
+            static std::atomic_bool logged{};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_INFO("QWEN4OP_QSA_PREFILL_TILE_V1 queries=%d keys=%d heads=%d\n", Q_TILE, K_TILE, H_TILE);
+            }
+        };
+        if (tile_variant == 1) {
+            launch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{}, std::integral_constant<int,2>{});
+        } else if (tile_variant == 2) {
+            launch(std::integral_constant<int,8>{}, std::integral_constant<int,128>{}, std::integral_constant<int,2>{});
+        } else {
+            launch(std::integral_constant<int,16>{}, std::integral_constant<int,32>{}, std::integral_constant<int,4>{});
+        }
+        return;
+    }
+#endif
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
