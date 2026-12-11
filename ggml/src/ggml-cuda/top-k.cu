@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "argsort.cuh"
 #include "top-k.cuh"
 
@@ -87,6 +89,72 @@ static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value) {
     const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
     return bits ^ mask;
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(CUB_TOP_K_AVAILABLE)
+using qwen4op_top1_key = unsigned long long;
+constexpr int QWEN4OP_TOP1_THREADS = 256;
+constexpr int QWEN4OP_TOP1_TILE = 1024;
+
+static __device__ __forceinline__ qwen4op_top1_key qwen4op_top1_block_max(qwen4op_top1_key best) {
+    constexpr unsigned full = 0xffffffffu;
+    __shared__ qwen4op_top1_key warp_best[QWEN4OP_TOP1_THREADS / 32];
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    #pragma unroll
+    for (int step = 16; step != 0; step >>= 1) {
+        const auto rival = __shfl_xor_sync(full, best, step);
+        best = best > rival ? best : rival;
+    }
+    if (lane == 0) {
+        warp_best[warp] = best;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < QWEN4OP_TOP1_THREADS / 32 ? warp_best[lane] : 0;
+        #pragma unroll
+        for (int step = 16; step != 0; step >>= 1) {
+            const auto rival = __shfl_xor_sync(full, best, step);
+            best = best > rival ? best : rival;
+        }
+    }
+    return best;
+}
+
+static __global__ void qwen4op_top1_tiles(const float * __restrict__ input,
+                                          qwen4op_top1_key * __restrict__ partial, int width) {
+    const int tile = blockIdx.x;
+    const int row = blockIdx.y;
+    const float * values = input + size_t(row) * width;
+    qwen4op_top1_key best = 0;
+    for (int i = threadIdx.x; i < QWEN4OP_TOP1_TILE; i += QWEN4OP_TOP1_THREADS) {
+        const int col = tile * QWEN4OP_TOP1_TILE + i;
+        if (col < width) {
+            // Identical to radix: order by float bits, break ties by lower column.
+            const auto score = top_k_float_to_ordered(values[col]);
+            const auto key = (qwen4op_top1_key(score) << 32) | (0xffffffffu - uint32_t(col));
+            best = best > key ? best : key;
+        }
+    }
+    best = qwen4op_top1_block_max(best);
+    if (threadIdx.x == 0) {
+        partial[row * gridDim.x + tile] = best;
+    }
+}
+
+static __global__ void qwen4op_top1_merge(const qwen4op_top1_key * __restrict__ partial,
+                                          int32_t * __restrict__ dst, int tiles) {
+    const auto * scores = partial + blockIdx.x * tiles;
+    qwen4op_top1_key best = 0;
+    for (int i = threadIdx.x; i < tiles; i += QWEN4OP_TOP1_THREADS) {
+        const auto key = scores[i];
+        best = best > key ? best : key;
+    }
+    best = qwen4op_top1_block_max(best);
+    if (threadIdx.x == 0) {
+        dst[blockIdx.x] = int32_t(0xffffffffu - uint32_t(best));
+    }
+}
+#endif
 
 // one state per cache line, so the gather atomics of different rows do not compete
 struct alignas(128) top_k_radix_state {
@@ -248,9 +316,95 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+namespace qsa_parallel_select {
+
+constexpr int block = 256;
+constexpr int digits = 256;
+
+template<int parts>
+static __global__ void select(const int * __restrict__ histograms, top_k_radix_state * __restrict__ states,
+                              int blocks_per_row, int shift) {
+    __shared__ int partial[parts][digits];
+    __shared__ int warp_totals[digits / 32];
+    const int row = blockIdx.x;
+    const int part = threadIdx.x / digits;
+    const int bin_index = threadIdx.x % digits;
+    const int digit = digits - 1 - bin_index;
+    const int lane = bin_index % 32;
+    const int warp = bin_index / 32;
+    const int * const scores = histograms + size_t(row)*blocks_per_row*digits + digit;
+    const auto state = states[row];
+
+    int a = 0, b = 0, c = 0, d = 0;
+    int index = part;
+    for (; index + 3*parts < blocks_per_row; index += 4*parts) {
+        a += scores[index*digits];
+        b += scores[(index + parts)*digits];
+        c += scores[(index + 2*parts)*digits];
+        d += scores[(index + 3*parts)*digits];
+    }
+    int count = a + b + c + d;
+    for (; index < blocks_per_row; index += parts) {
+        count += scores[index*digits];
+    }
+    if constexpr (parts > 1) {
+        partial[part][bin_index] = count;
+        __syncthreads();
+        if (part == 0) {
+#pragma unroll
+            for (int p = 1; p < parts; ++p) {
+                count += partial[p][bin_index];
+            }
+        }
+    }
+
+    int inclusive = count;
+    if (part == 0) {
+#pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            const int preceding = __shfl_up_sync(0xffffffffu, inclusive, delta);
+            inclusive += lane >= delta ? preceding : 0;
+        }
+        if (lane == 31) {
+            warp_totals[warp] = inclusive;
+        }
+    }
+    __syncthreads();
+
+    if (part == 0 && count) {
+        for (int i = 0; i < warp; ++i) {
+            inclusive += warp_totals[i];
+        }
+        const int preceding = inclusive - count;
+        if (preceding < state.rank && state.rank <= inclusive) {
+            auto next = state;
+            next.rank -= preceding;
+            next.prefix |= uint32_t(digit) << shift;
+            next.prefix_mask |= uint32_t(digits - 1) << shift;
+            states[row] = next;
+        }
+    }
+}
+
+} // namespace qsa_parallel_select
+#endif
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_RADIX_SELECT4");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const int device = ggml_cuda_get_device();
+    const bool select4 = enabled && k == 512 && nrows >= 1 && nrows <= 2 && ncols >= 32768 &&
+                         ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL;
+    if (select4) {
+        static const bool logged = [] { GGML_LOG_INFO("QWEN4OP_QSA_RADIX_SELECT4_ACTIVE\n"); return true; }();
+        (void) logged;
+    }
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -276,8 +430,15 @@ static void top_k_radix_cuda(
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
-            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (select4) {
+                qsa_parallel_select::select<4><<<iter_nrows, 1024, 0, stream>>>(histograms, states, blocks_per_row, shift);
+            } else
+#endif
+            {
+                top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+                    <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+            }
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
@@ -332,6 +493,26 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(CUB_TOP_K_AVAILABLE)
+    static const bool qwen4op_top1 = [] {
+        const char * flag = std::getenv("QWEN4OP_CUDA_TOP1_RADIX");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (qwen4op_top1 && k == 1 && nrows >= 1 && nrows <= 8 && ncols >= 16384 && ncols <= 262144) {
+        static const bool reported = [] {
+            GGML_LOG_INFO("QWEN4OP_TOP1_RADIX_V1\n");
+            return true;
+        }();
+        (void) reported;
+        const int tiles = (ncols + QWEN4OP_TOP1_TILE - 1) / QWEN4OP_TOP1_TILE;
+        ggml_cuda_pool_alloc<qwen4op_top1_key> partial(pool, nrows * tiles);
+        qwen4op_top1_tiles<<<dim3(tiles, nrows), QWEN4OP_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), ncols);
+        qwen4op_top1_merge<<<nrows, QWEN4OP_TOP1_THREADS, 0, stream>>>(partial.get(), dst_d, tiles);
+        return;
+    }
+#endif
 
     const int device = ggml_cuda_get_device();
 
