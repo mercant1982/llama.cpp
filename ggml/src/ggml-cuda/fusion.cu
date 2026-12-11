@@ -2456,7 +2456,376 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+#include "mmf.cuh"
+#include "qwen4op-hc-fused.cuh"
+#include "qwen4op-hc-match.inc"
+template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+__launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
+static __global__ void mul_mat_f_hc_up_mix_pdl(
+        const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, const float * GGML_CUDA_RESTRICT normalized, float * GGML_CUDA_RESTRICT dst,
+        const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+// TODO: handle this in a consistent and simpler way after AMD MFMA support has been added
+#if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE)
+    if constexpr (!(std::is_same_v<T, half2> || std::is_same_v<T, nv_bfloat162>) || rows_per_block != MMF_ROWS_PER_BLOCK) {NO_DEVICE_CODE;} else {
+    typedef tile<16, 8,  T,     get_input_data_layout()> tile_A;
+    typedef tile<16, 8,  T,     get_input_data_layout()> tile_B;
+    typedef tile<16, 16, float, DATA_LAYOUT_J_MAJOR>     tile_C;
+#elif defined(AMD_MFMA_AVAILABLE)
+    if constexpr (rows_per_block != MMF_ROWS_PER_BLOCK_CDNA) {NO_DEVICE_CODE;} else {
+    typedef tile<16, 8,  T,     DATA_LAYOUT_I_MAJOR> tile_A;
+    typedef tile<16, 8,  T,     DATA_LAYOUT_I_MAJOR> tile_B;
+    typedef tile<16, 16, float, DATA_LAYOUT_J_MAJOR> tile_C;
+#else
+#ifdef VOLTA_MMA_AVAILABLE
+    if constexpr (!std::is_same_v<T, half2> || rows_per_block != MMF_ROWS_PER_BLOCK) {NO_DEVICE_CODE;} else {
+    typedef tile<32, 4, T,     DATA_LAYOUT_I_MAJOR>          tile_A;
+    typedef tile< 8, 4, T,     DATA_LAYOUT_I_MAJOR_MIRRORED> tile_B;
+    typedef tile<32, 8, float, DATA_LAYOUT_I_MAJOR>          tile_C;
+#else
+    if constexpr (rows_per_block != MMF_ROWS_PER_BLOCK) {NO_DEVICE_CODE;} else {
+    typedef tile<16, 8, T>     tile_A;
+    typedef tile<8,  8, T>     tile_B;
+    typedef tile<16, 8, float> tile_C;
+#endif // VOLTA_MMA_AVAILABLE
+#endif // defined(AMD_WMMA_AVAILABLE)
+    if constexpr (!tile_A::supported() || !tile_B::supported() || !tile_C::supported()) {
+        NO_DEVICE_CODE;
+        return;
+    }
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int tile_k_padded = warp_size + mmf_get_padding();
+    constexpr int ntA = rows_per_block / tile_A::I;
+    constexpr int ntB = (cols_per_block + tile_B::I - 1) / tile_B::I;
+
+    static_assert(rows_per_block == 32 && cols_per_block == 2 && nwarps == 2);
+    static_assert(std::is_same_v<T, nv_bfloat162>);
+    // Each CTA covers eight channels and all four streams for those channels.
+    ggml_cuda_pdl_lc();
+    const int row0 = blockIdx.x * 8;
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = channel_dst / channel_ratio;
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = sample_dst / sample_ratio;
+    const int sample_y    = sample_dst;
+
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row;
+    y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    [[maybe_unused]] const float2 * y2 = (const float2 *) y;
+
+    extern __shared__ char data_mmv[];
+
+    tile_C C[ntA][ntB];
+
+    T * tile_xy = (T *) data_mmv + threadIdx.y*(tile_A::I * tile_k_padded);
+
+    // The pinned shape has 128 pairs and each of the two warps stages 32 per tile.
+    GGML_UNUSED(ncols);
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        const int col = threadIdx.y*warp_size + threadIdx.x + tile*nwarps*warp_size;
+        tile_A A[ntA][warp_size / tile_A::J];
+#pragma unroll
+        for (int itA = 0; itA < ntA; ++itA) {
+            ggml_cuda_syncwarp();
+#pragma unroll
+            for (int i = 0; i < tile_A::I; ++i) {
+                const int local_row = itA*tile_A::I + i;
+                const int stream_row = (local_row / 8) * 2048 + local_row % 8;
+                tile_xy[i*tile_k_padded + threadIdx.x] = x[stream_row*stride_row + col];
+            }
+            ggml_cuda_syncwarp();
+#pragma unroll
+            for (int k0 = 0; k0 < warp_size; k0 += tile_A::J) {
+                load_ldmatrix(A[itA][k0/tile_A::J], tile_xy + k0, tile_k_padded);
+            }
+        }
+
+        // A came from an immutable weight tensor. y and normalized are graph outputs.
+        if (tile == 0) {
+            ggml_cuda_pdl_sync();
+        }
+
+#pragma unroll
+        for (int itB = 0; itB < ntB; ++itB) {
+            ggml_cuda_syncwarp();
+            if constexpr (std::is_same_v<T, float>) {
+#pragma unroll
+                for (int j0 = 0; j0 < tile_B::I; ++j0) {
+                    const int j = j0 + itB*tile_B::I;
+
+                    tile_xy[j0*tile_k_padded + threadIdx.x] = j < cols_per_block ? y[j*stride_col_y + col] : 0.0f;
+                }
+            } else if constexpr (std::is_same_v<T, half2> || std::is_same_v<T, nv_bfloat162>) {
+#pragma unroll
+                for (int j0 = 0; j0 < tile_B::I; ++j0) {
+                    const int j = j0 + itB*tile_B::I;
+
+                    const float2 tmp = j < cols_per_block ? y2[j*stride_col_y + col] : make_float2(0.0f, 0.0f);
+                    tile_xy[j0*tile_k_padded + threadIdx.x] = ggml_cuda_cast<T>(tmp);
+                }
+            } else {
+                static_assert(std::is_same_v<T, void>, "unsupported type");
+            }
+            ggml_cuda_syncwarp();
+#pragma unroll
+            for (int k0 = 0; k0 < warp_size; k0 += tile_B::J) {
+                tile_B B;
+                load_ldmatrix(B, tile_xy + k0, tile_k_padded);
+#pragma unroll
+                for (int itA = 0; itA < ntA; ++itA) {
+                    mma(C[itA][itB], A[itA][k0/tile_B::J], B);
+                }
+            }
+        }
+    }
+
+    float * buf_iw = (float *) data_mmv;
+    constexpr int kiw = nwarps*rows_per_block + mmf_get_padding();
+
+    if (nwarps > 1) {
+        __syncthreads();
+    } else {
+        ggml_cuda_syncwarp();
+    }
+#pragma unroll
+    for (int itB = 0; itB < ntB; ++itB) {
+#pragma unroll
+        for (int itA = 0; itA < ntA; ++itA) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = threadIdx.y*rows_per_block + itA*tile_C::I + tile_C::get_i(l);
+                const int j = itB*tile_C::J + tile_C::get_j(l);
+                buf_iw[j*kiw + i] = C[itA][itB].x[l];
+            }
+        }
+    }
+
+    if (nwarps > 1) {
+        __syncthreads();
+    } else {
+        ggml_cuda_syncwarp();
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < cols_per_block; j0 += nwarps) {
+        const int j = j0 + threadIdx.y;
+
+        if (j0 + nwarps > cols_per_block && j >= cols_per_block) {
+            return;
+        }
+
+        float sum[rows_per_block/warp_size] = {0.0f};
+        static_assert((rows_per_block % warp_size) == 0, "rows_per_block must be a multiple of warp_size.");
+#pragma unroll
+        for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
+#pragma unroll
+            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+                const int i = i0 + i1*warp_size + threadIdx.x;
+
+                sum[i1] += buf_iw[j*kiw + i];
+            }
+        }
+
+#pragma unroll
+        for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+            const int channel = threadIdx.x & 7;
+            const float sigmoid = 1.0f / (1.0f + expf(-sum[i0]));
+            float value = 0.0f;
+#pragma unroll
+            for (int stream = 0; stream < 4; ++stream) {
+                const float weight = __shfl_sync(0xffffffffu, sigmoid, 8 * stream + channel);
+                const float activation = normalized[j * 8192 + 2048 * stream + row0 + channel];
+                value += activation * weight;
+            }
+            if (threadIdx.x < 8) {
+                dst[j*stride_col_dst + row0 + channel] = 0.25f * value;
+            }
+        }
+    }
+    }
+#else
+    GGML_UNUSED_VARS(x, y, normalized, dst,
+        ncols, stride_row, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    NO_DEVICE_CODE;
+#endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+}
+
+//This kernel is for larger batch sizes of mul_mat_id
+
+static bool qwen4op_hc_up_dispatch(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int index) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("QWEN4OP_HC_UP_DISPATCH");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (!enabled || !qwen4op_hc_up_mix_matches(graph, index, ctx.device)) {
+        return false;
+    }
+    const int output = index + 2;
+    const auto * dot = graph->nodes[index];
+    const auto * out = graph->nodes[output];
+    const auto * w = static_cast<const nv_bfloat162 *>(dot->src[0]->data);
+    const auto * lo = static_cast<const float *>(dot->src[1]->data);
+    const auto * norm = static_cast<const float *>(out->src[0]->data);
+    if (reinterpret_cast<uintptr_t>(w) % alignof(nv_bfloat162) ||
+            reinterpret_cast<uintptr_t>(lo) % alignof(float2) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, index, 3, &output, 1)) {
+        return false;
+    }
+    constexpr size_t shared = 2 * 16 * 36 * sizeof(nv_bfloat162);
+    // MMF reads inputs without griddepcontrol.wait. Match the native launch.
+    static const bool stage = [] {
+        const char * flag = std::getenv("QWEN4OP_HC_UP_PDL_WEIGHT_STAGE");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const auto * weights = dot->src[0];
+    if (stage && weights->op == GGML_OP_NONE && !weights->view_src &&
+            ggml_backend_buffer_get_usage(weights->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        const auto launch = ggml_cuda_kernel_launch_params(dim3(256), dim3(32, 2), shared, ctx.stream());
+        ggml_cuda_kernel_launch(mul_mat_f_hc_up_mix_pdl<nv_bfloat162, 32, 2, 2>, launch,
+            w, lo, norm, static_cast<float *>(out->data), 128, 128, 128, 2048, 1, 0, 0, 0, 1, 0, 0, 0);
+        static const bool witnessed = [] { GGML_LOG_INFO("QWEN4OP_HC_UP_PDL_WAIT_V1\n"); return true; }();
+        GGML_UNUSED(witnessed);
+    } else {
+        mul_mat_f_hc_up_mix<nv_bfloat162, 32, 2, 2><<<dim3(256), dim3(32, 2), shared, ctx.stream()>>>(
+            w, lo, norm, static_cast<float *>(out->data), 128, 128, 128, 2048, 1, 0, 0, 0, 1, 0, 0, 0);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    static const bool witness = [] { GGML_LOG_INFO("QWEN4OP_HC_UP_DISPATCH active=1\n"); return true; }();
+    GGML_UNUSED(witness);
+    return true;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The assignment of pairs and each reduction stage match native BF16 MMVF.
+// Share all columns' per-warp sums at one barrier and assume the measured geometry.
+template <int columns, bool scale>
+static __global__ void qwen4op_hc_down_bf16_exact(const nv_bfloat162 * __restrict__ weights,
+                                           const float2 * __restrict__ input, float * __restrict__ output) {
+    constexpr int n_pairs = 4096;
+    constexpr int out_rows = 260;
+    constexpr int workers = 256;
+    constexpr unsigned mask = 0xffffffffu;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+
+#if defined(GGML_CUDA_USE_PDL)
+    ggml_cuda_pdl_sync();
+#endif
+    const auto * matrix_row = weights + row * n_pairs;
+    float acc[columns] = {};
+#pragma unroll 4
+    for (int pair = tid; pair < n_pairs; pair += workers) {
+        const nv_bfloat162 w = matrix_row[pair];
+#pragma unroll
+        for (int c = 0; c < columns; ++c) {
+            const float2 x = input[c * n_pairs + pair];
+            acc[c] = fmaf(w.x, x.x, acc[c]);
+            acc[c] = fmaf(w.y, x.y, acc[c]);
+        }
+    }
+#if defined(GGML_CUDA_USE_PDL)
+    ggml_cuda_pdl_lc();
+#endif
+    __shared__ float partial[columns][workers / 32];
+#pragma unroll
+    for (int c = 0; c < columns; ++c) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2) {
+            acc[c] += __shfl_xor_sync(mask, acc[c], offset);
+        }
+        if (lane == 0) {
+            partial[c][warp] = acc[c];
+        }
+    }
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+#pragma unroll
+    for (int c = 0; c < columns; ++c) {
+        float dot = lane < workers / 32 ? partial[c][lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2) {
+            dot += __shfl_xor_sync(mask, dot, offset);
+        }
+        if (lane == c) {
+            output[c * out_rows + row] = scale ? dot * 0.25f : dot;
+        }
+    }
+}
+#endif
+
+static bool qwen4op_hc_down_scaled_match(const ggml_cgraph * graph, int i, int device) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool enabled = [] {
+        const char * flag = std::getenv("QWEN4OP_HC_DOWN_BF16_WIDTH");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    if (!enabled || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_BLACKWELL || i + 1 >= graph->n_nodes) {
+        return false;
+    }
+    const auto * dot = graph->nodes[i];
+    const auto * out = graph->nodes[i + 1];
+    if (dot->op != GGML_OP_MUL_MAT || out->op != GGML_OP_SCALE || out->src[0] != dot ||
+            ggml_get_src_scale(dot, 0) || ggml_get_op_params_f32(out, 0) != 0.25f || ggml_get_op_params_f32(out, 1) != 0.0f) {
+        return false;
+    }
+    const auto * w = dot->src[0];
+    const auto * x = dot->src[1];
+    return w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32 &&
+           w->ne[0] == 8192 && w->ne[1] == 260 && x->ne[0] == 8192 && (x->ne[1] == 2 || x->ne[1] == 4) &&
+           out->ne[0] == 260 && out->ne[1] == x->ne[1] && ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_matrix(out) &&
+           ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(out) &&
+           ggml_can_fuse(graph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE });
+#else
+    GGML_UNUSED_VARS(graph, i, device);
+    return false;
+#endif
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (qwen4op_hc_down_scaled_match(cgraph, i, cuda_ctx->device)) {
+        const ggml_tensor * dot = cgraph->nodes[i];
+        const ggml_tensor * out = cgraph->nodes[i + 1];
+        const auto * weights = reinterpret_cast<const nv_bfloat162 *>(dot->src[0]->data);
+        const auto * input = reinterpret_cast<const float2 *>(dot->src[1]->data);
+        auto * output = reinterpret_cast<float *>(out->data);
+        const int outputs[] = { i + 1 };
+        if (reinterpret_cast<uintptr_t>(weights) % alignof(nv_bfloat162) == 0 &&
+                reinterpret_cast<uintptr_t>(input) % alignof(float2) == 0 &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 1)) {
+            const auto params = ggml_cuda_kernel_launch_params(dim3(260), dim3(256), 0, cuda_ctx->stream());
+            if (out->ne[1] == 2) {
+                ggml_cuda_kernel_launch(qwen4op_hc_down_bf16_exact<2, true>, params, weights, input, output);
+            } else {
+                ggml_cuda_kernel_launch(qwen4op_hc_down_bf16_exact<4, true>, params, weights, input, output);
+            }
+            static const bool logged = [] {
+                GGML_LOG_INFO("QWEN4OP_HC_DOWN_BF16_WIDTH_V1\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+            return 1;
+        }
+    }
+#endif
+
+    if (qwen4op_hc_up_dispatch(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -3053,6 +3422,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (qwen4op_hc_up_mix_matches(cgraph, i, cuda_ctx->device)) {
+            static const bool witness = [] { GGML_LOG_INFO("QWEN4OP_HC_UP_ALLOC active=1\n"); return true; }();
+            GGML_UNUSED(witness);
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (qwen4op_hc_down_scaled_match(cgraph, i, cuda_ctx->device)) {
+            add_alloc_deps(i, i + 1);
+            ++i;
+            continue;
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
