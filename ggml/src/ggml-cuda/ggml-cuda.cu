@@ -1,4 +1,7 @@
 #include "ggml-cuda.h"
+#include <cstring>
+#include <cstdlib>
+#include <mutex>
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -4962,6 +4965,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const char * stack_policy = std::getenv("QWEN4OP_CUDA_STACK512");
+    if (device == 0 && ggml_backend_cuda_get_device_count() == 1 &&
+            ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL && stack_policy && std::strcmp(stack_policy, "1") == 0) {
+        static std::once_flag configure_stack;
+        std::call_once(configure_stack, [device] {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 512));
+            size_t actual = 0;
+            CUDA_CHECK(cudaDeviceGetLimit(&actual, cudaLimitStackSize));
+            GGML_LOG_INFO("QWEN4OP_CUDA_STACK512 requested=512 actual=%zu\n", actual);
+        });
+    }
+#endif
 
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
