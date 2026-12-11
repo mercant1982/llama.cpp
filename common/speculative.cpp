@@ -1,3 +1,4 @@
+#include "../src/llama-memory-hybrid-idx.h"
 #include "speculative.h"
 
 #include "common.h"
@@ -2018,6 +2019,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        if (std::getenv("FABLE_OWN_KV")) {
+            char arch[64] = {};
+            const int len = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+            auto * tgt = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_tgt));
+            auto * dft = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_dft));
+            GGML_ASSERT(len > 0 && std::string(arch) == "qwen4exp" && is_mem_shared);
+            GGML_ASSERT(llama_get_model(ctx_tgt) != llama_get_model(ctx_dft) && tgt && dft && tgt != dft);
+            GGML_ASSERT(tgt->get_mem_attn() && dft->get_mem_attn() && tgt->get_mem_attn() != dft->get_mem_attn());
+            GGML_ASSERT(tgt->get_mem_idx() && dft->get_mem_idx() && tgt->get_mem_idx() != dft->get_mem_idx());
+            is_mem_shared = false;
+            LOG_INF("FABLE own-kv shared_embed=1 distinct_attn=1 distinct_index=1\n");
+        }
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -2056,6 +2069,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
+    // Keep absolute positions. Drop aligned groups only from the draft. Reserve one
+    // target batch and the MTP proposal; do not move or rotate target K/V.
+
+    void trim_window(llama_context * ctx, llama_pos start, int count) {
+        const int cap = llama_n_ctx(ctx);
+        if (!std::getenv("FABLE_MTP_CELLS")) return;
+        GGML_ASSERT(cap == std::atoi(std::getenv("FABLE_MTP_CELLS")) && !is_mem_shared && n_seq == 1);
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        GGML_ASSERT(mem && mem->get_mem_attn());
+        const auto dropped_before = mem->get_mem_attn()->seq_pos_min(0);
+        const auto last = mem->get_mem_attn()->seq_pos_max(0);
+        if (mem->get_mem_idx()) {
+            GGML_ASSERT(mem->get_mem_idx()->seq_pos_min(0) == dropped_before);
+            GGML_ASSERT(mem->get_mem_idx()->seq_pos_max(0) == last);
+        }
+        // A replay of an arbitrary prefix below the retained boundary needs a full refill.
+        // Fail closed on this research branch instead of using incomplete historical state.
+        GGML_ASSERT(start == 0 || (start > dropped_before && last >= start - 1));
+        const int stride = n_batch_tgt;
+        GGML_ASSERT(stride > 0 && stride % 4 == 0 && count <= stride && stride + params.n_max < cap);
+        const int excess = start + count + params.n_max - cap;
+        const llama_pos cut = excess > 0 ? ((excess+stride-1)/stride)*stride : 0;
+        if (cut > 0 && cut > dropped_before) {
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, cut));
+            GGML_ASSERT(mem->get_mem_attn()->seq_pos_min(0) == cut);
+            GGML_ASSERT(!mem->get_mem_idx() || mem->get_mem_idx()->seq_pos_min(0) == cut);
+            LOG_INF("FABLE trim cap=%d abs=%d tokens=%d cut=%d\n", cap,start,count,cut);
+        }
+    }
+
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
@@ -2085,7 +2128,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        if (std::getenv("FABLE_OWN_KV")) {
+            auto * dft = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_dft));
+            LOG_INF("FABLE retained prompt=%d min=%d max=%d imin=%d imax=%d\n", N,
+                    dft->get_mem_attn()->seq_pos_min(seq_id),dft->get_mem_attn()->seq_pos_max(seq_id),
+                    dft->get_mem_idx()->seq_pos_min(seq_id),dft->get_mem_idx()->seq_pos_max(seq_id));
+        }
 
+        if (std::getenv("FABLE_SHAPE_LOG")) {
+            LOG_INF("FABLE allocation target=%u draft=%u\n",
+                  llama_n_ctx(params.ctx_tgt), llama_n_ctx(params.ctx_dft));
+        }
         if (pos_max < N - 1 && !is_mem_shared) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
@@ -2169,6 +2222,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
             }
 
+            trim_window(ctx_dft, batch_in.tokens[0].pos[0], n_tokens);
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
@@ -3249,6 +3303,12 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    if (const char * window = std::getenv("FABLE_MTP_CELLS")) {
+        const std::string w(window);
+        GGML_ASSERT(w == "4096" || w == "16384" || w == "32768");
+        GGML_ASSERT(has_draft && spec_mtp && params.n_parallel == 1 && (cparams.n_ctx == 131072 || cparams.n_ctx == 262144 || cparams.n_ctx == 524288 || cparams.n_ctx == 1048576));
+        cparams.n_ctx = std::stoi(w);
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
@@ -3623,6 +3683,10 @@ void common_speculative_draft(common_speculative * spec) {
                             common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
                             impl.get()->n_call_draft, result.size());
 
+                    if (std::getenv("FABLE_SHAPE_LOG")) {
+                        LOG_INF("FABLE proposal pos=%d impl=%s verify=%zu\n", dp.pos0,
+                             common_speculative_type_to_str(impl.get()->type).c_str(), result.size());
+                    }
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
 
