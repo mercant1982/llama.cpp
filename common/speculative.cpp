@@ -2554,6 +2554,294 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     }
 };
 
+// Prompt-only copy proposals. A cursor can only advance on target-accepted tokens.
+class ngram_source_cursor {
+public:
+    enum class anchor { none, local, global };
+
+    void begin(const llama_tokens & prompt) {
+        reset();
+        if (prompt.size() < min_source_tokens || prompt.size() > max_source_tokens) {
+            return;
+        }
+        source = prompt;
+        size_t buckets = 32;
+        while (buckets < source.size() && buckets < max_bucket_count) {
+            buckets *= 2;
+        }
+        heads.assign(buckets, missing);
+        next.assign(source.size(), missing);
+        for (size_t last = initial_anchor - 1; last + 1 < source.size(); ++last) {
+            const size_t bucket = hash_source(last) & (heads.size() - 1);
+            next[last] = heads[bucket];
+            heads[bucket] = static_cast<uint32_t>(last);
+        }
+    }
+
+    void reset() {
+        source.clear();
+        heads.clear();
+        next.clear();
+        break_run();
+        confirmed_pos = missing;
+        confirmed_history = 0;
+        last_history_size = 0;
+    }
+
+    void discard_pending() {
+        proposed_pos = missing;
+        proposed_history = 0;
+        proposed_count = 0;
+    }
+
+    void break_run() {
+        ramp_width = 4;
+        full_probes = 0;
+        discard_pending();
+    }
+
+    void accept(size_t count) {
+        ramp_width = proposed_pos != missing && count == proposed_count
+                   ? std::min<size_t>(256, 2 * count) : 4;
+        if (proposed_pos == missing || count != proposed_count) {
+            // A rejected or truncated speculative continuation must earn a new wide window.
+            full_probes = 0;
+        } else if (count >= probe_size) {
+            full_probes = 2;
+        } else {
+            // A current request/slot limit can yield a smaller probe. Two fully accepted
+            // consecutive probes at the very same source and history boundary also qualify.
+            full_probes = std::min(2u, full_probes + 1);
+        }
+        if (proposed_pos != missing && count > 0 && count <= proposed_count) {
+            confirmed_pos = proposed_pos + 1 + count;
+            confirmed_history = proposed_history + 1 + count;
+        }
+        discard_pending();
+    }
+
+    anchor draft(const llama_tokens & history, llama_token sampled, size_t key_size, size_t max_count,
+                 llama_tokens & result) {
+        if (proposed_pos != missing) {
+            break_run(); // A second draft call abandoned the unverified proposal.
+        }
+        if (source.empty() || max_count < 2) {
+            return anchor::none;
+        }
+        if (history.size() < last_history_size || !same_prompt(history)) {
+            // Compaction, checkpoint restore, or a replaced prompt without begin().
+            reset();
+            return anchor::none;
+        }
+        last_history_size = history.size();
+
+        // The last sampled token is already fixed by the target, but isn't in history yet.
+        const size_t generated = history.size() - source.size() + 1;
+        const size_t suffix = std::min(generated, max_suffix);
+        const size_t minimum = std::max(key_size, initial_anchor);
+        if (suffix < minimum) {
+            return anchor::none;
+        }
+
+        const size_t predicted = prediction(history.size());
+        choice best;
+        if (predicted != missing && predicted + local_radius >= local_anchor - 1) {
+            const size_t start = std::max(local_anchor - 1, predicted > local_radius ? predicted - local_radius : 0);
+            const size_t end = std::min(source.size() - 2, predicted + local_radius);
+            for (size_t pos = start; pos <= end; ++pos) {
+                consider(best, history, sampled, pos, suffix, local_anchor, max_count, predicted);
+            }
+            if (offer(best, history.size(), max_count, result)) {
+                return anchor::local;
+            }
+        }
+
+        best = {};
+        const size_t bucket = hash_generated(history, sampled) & (heads.size() - 1);
+        uint32_t pos = heads[bucket];
+        size_t checked = 0;
+        for (; pos != missing && checked < max_candidates; pos = next[pos], ++checked) {
+            consider(best, history, sampled, pos, suffix, minimum, max_count, predicted);
+        }
+        // A truncated collision chain may contain a better occurrence. Let the next configured drafter handle it.
+        if (pos == missing && offer(best, history.size(), max_count, result)) {
+            return anchor::global;
+        }
+        return anchor::none;
+    }
+
+private:
+    static constexpr uint32_t missing = UINT32_MAX;
+    static constexpr size_t initial_anchor = 6;
+    static constexpr size_t probe_size = 8;
+    static constexpr size_t local_anchor = initial_anchor;
+    static constexpr size_t local_radius = 32;
+    static constexpr size_t prediction_horizon = 64;
+    static constexpr size_t max_suffix = 48;
+    static constexpr size_t max_candidates = 64;
+    static constexpr size_t min_source_tokens = 256;
+    static constexpr size_t max_source_tokens = 1u << 20;
+    static constexpr size_t max_bucket_count = 1u << 18;
+
+    struct choice {
+        size_t pos = missing;
+        size_t suffix = 0;
+        size_t distance = missing;
+        bool ambiguous = false;
+    };
+
+    llama_tokens source;
+    std::vector<uint32_t> heads;
+    std::vector<uint32_t> next;
+    size_t confirmed_pos = missing;
+    size_t confirmed_history = 0;
+    size_t last_history_size = 0;
+    size_t proposed_pos = missing;
+    size_t proposed_history = 0;
+    size_t proposed_count = 0;
+    unsigned full_probes = 0;
+    size_t ramp_width = 4;
+    const bool ramp = std::getenv("FABLE_NGRAM_RAMP4") != nullptr;
+
+    static uint64_t mix(uint64_t hash, llama_token token) {
+        return (hash ^ static_cast<uint32_t>(token)) * UINT64_C(1099511628211);
+    }
+
+    uint64_t hash_source(size_t last) const {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t pos = last + 1 - initial_anchor; pos <= last; ++pos) {
+            hash = mix(hash, source[pos]);
+        }
+        return hash;
+    }
+
+    static uint64_t hash_generated(const llama_tokens & history, llama_token sampled) {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t pos = history.size() + 1 - initial_anchor; pos < history.size(); ++pos) {
+            hash = mix(hash, history[pos]);
+        }
+        return mix(hash, sampled);
+    }
+
+    bool same_prompt(const llama_tokens & history) const {
+        if (history.size() < source.size()) {
+            return false;
+        }
+        // Avoid rescanning the entire immutable prompt on every decode. begin() is called at request start.
+        const size_t witness = std::min<size_t>(8, source.size());
+        return std::equal(source.begin(), source.begin() + witness, history.begin()) &&
+               std::equal(source.end() - witness, source.end(), history.begin() + source.size() - witness);
+    }
+
+    size_t prediction(size_t history_size) const {
+        if (confirmed_pos == missing || history_size < confirmed_history) {
+            return missing;
+        }
+        const size_t drift = history_size - confirmed_history;
+        return drift <= prediction_horizon ? confirmed_pos + drift : missing;
+    }
+
+    size_t bounded_count(size_t pos, size_t cap) const {
+        return std::min(cap, source.size() - 1 - pos);
+    }
+
+    void consider(choice & best, const llama_tokens & history, llama_token sampled,
+                  size_t pos, size_t max_match, size_t minimum, size_t max_count, size_t predicted) const {
+        if (source[pos] != sampled || bounded_count(pos, max_count) < 2) {
+            return;
+        }
+        size_t count = 1;
+        while (count < max_match && pos >= count && source[pos - count] == history[history.size() - count]) {
+            ++count;
+        }
+        if (count < minimum) {
+            return;
+        }
+        const size_t distance = predicted == missing ? 0 : (pos < predicted ? predicted - pos : pos - predicted);
+        if (count > best.suffix || (count == best.suffix && distance < best.distance)) {
+            best = {pos, count, distance, false};
+        } else if (count == best.suffix && distance == best.distance) {
+            const size_t count_a = bounded_count(pos, max_count);
+            const size_t count_b = bounded_count(best.pos, max_count);
+            best.ambiguous |= count_a != count_b || !std::equal(source.begin() + pos + 1,
+                    source.begin() + pos + 1 + count_a, source.begin() + best.pos + 1);
+        }
+    }
+
+    bool offer(const choice & best, size_t history_size, size_t max_count, llama_tokens & result) {
+        if (best.pos == missing || best.ambiguous) {
+            return false;
+        }
+        if (history_size != confirmed_history || best.pos != confirmed_pos) {
+            full_probes = 0;
+            ramp_width = 4;
+        }
+        if (ramp) {
+            max_count = std::min(max_count, ramp_width);
+        } else if (full_probes < 2) {
+            max_count = std::min(max_count, probe_size);
+        }
+        const auto start = source.begin() + best.pos + 1;
+        const auto end = start + bounded_count(best.pos, max_count);
+        const auto boundary = std::find_if(start, end, [](llama_token token) { return token < 0; });
+        if (boundary - start < 2) {
+            return false;
+        }
+        result.assign(start, boundary);
+        proposed_pos = best.pos;
+        proposed_history = history_size;
+        proposed_count = result.size();
+        return true;
+    }
+};
+
+struct common_speculative_impl_source_cursor final : common_speculative_impl {
+    std::vector<ngram_source_cursor> cursors;
+    const size_t key_size;
+    const bool trace;
+
+    common_speculative_impl_source_cursor(const common_params_speculative_ngram_map & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K, n_seq, params.size_m),
+          cursors(n_seq), key_size(params.size_n), trace(std::getenv("LLAMA_NGRAM_CURSOR_TRACE") != nullptr) {
+        LOG_INF("confirmed source cursor -> ngram-mod: probe=8 anchor=%zu cap=%d min_prompt=256\n", key_size, n_max);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        cursors.at(seq_id).begin(prompt);
+    }
+
+    bool process(const common_batch &) override { return true; }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            const auto cap = dp.n_max > 0 ? std::min(n_max, dp.n_max) : n_max;
+            const auto match = cursors[i].draft(*dp.prompt, dp.id_last, key_size, cap, *dp.result);
+            if (trace && match != ngram_source_cursor::anchor::none) {
+                LOG_INF("source cursor hit slot=%zu kind=%s history=%zu proposed=%zu\n", i,
+                        match == ngram_source_cursor::anchor::local ? "local" : "global",
+                        dp.prompt->size(), dp.result->size());
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t count, bool is_other) override {
+        auto & cursor = cursors.at(seq_id);
+        if (is_other) {
+            cursor.break_run();
+        } else {
+            cursor.accept(count);
+        }
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> &) override {
+        cursors.at(seq_id).reset();
+    }
+};
+
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
     // n_seq configs
     std::vector<common_ngram_map> config;
@@ -3493,6 +3781,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K: {
+                // In the hybrid configuration map-k supplies only prompt-copy proposals.
+                // A miss goes through the ordinary ngram-mod then the neural drafter.
+                if (std::find(params.types.begin(), params.types.end(),
+                              COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params.types.end()) {
+                    impls.push_back(std::make_unique<common_speculative_impl_source_cursor>(config.params.ngram_map_k, n_seq));
+                    break;
+                }
                 impls.push_back(
                         std::make_unique<common_speculative_impl_ngram_map_k>(
                             get_common_ngram_map(config.type, config.params.ngram_map_k), n_seq));
