@@ -127,6 +127,8 @@ struct llama_model_loader {
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
     gguf_context_ptr metadata_ptr;
+    // Keeps the physical GGUF alive while metadata_ptr presents the embedded draft.
+    gguf_context_ptr qwen4op_container_metadata;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;

@@ -539,7 +539,7 @@ llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
-        const std::string & fname,
+        const std::string & fname_input,
         std::vector<std::string> & splits,
         FILE * file,
         llama_load_mode load_mode,
@@ -549,6 +549,14 @@ llama_model_loader::llama_model_loader(
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+    const std::string mtp_suffix = "::mtp";
+    const std::string dflash_suffix = "::dflash";
+    const bool qwen4op_dflash = fname_input.size() >= dflash_suffix.size() &&
+        fname_input.compare(fname_input.size() - dflash_suffix.size(), dflash_suffix.size(), dflash_suffix) == 0;
+    const std::string & draft_suffix = qwen4op_dflash ? dflash_suffix : mtp_suffix;
+    const bool qwen4op_draft = fname_input.size() >= draft_suffix.size() &&
+        fname_input.compare(fname_input.size() - draft_suffix.size(), draft_suffix.size(), draft_suffix) == 0;
+    const std::string fname = qwen4op_draft ? fname_input.substr(0, fname_input.size() - draft_suffix.size()) : fname_input;
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -579,24 +587,118 @@ llama_model_loader::llama_model_loader(
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
         }
 
+        const int64_t marker_key = gguf_find_key(metadata, "qwen4op.mtp.header");
+        const int64_t embedded_key = qwen4op_dflash ? gguf_find_key(metadata, "qwen4op.dflash.header") : marker_key;
+        const bool qwen4op_container = marker_key >= 0;
+        if (qwen4op_container && (gguf_get_kv_type(metadata, marker_key) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(metadata, marker_key) != GGUF_TYPE_UINT8 || !splits.empty())) {
+            throw std::runtime_error("invalid embedded MTP container marker or splits");
+        }
+        gguf_context * physical_metadata = metadata;
+        ggml_context * draft_ctx = nullptr;
+        if (qwen4op_draft) {
+            if (!qwen4op_container || embedded_key < 0 || !splits.empty() ||
+                gguf_get_kv_type(metadata, embedded_key) != GGUF_TYPE_ARRAY ||
+                gguf_get_arr_type(metadata, embedded_key) != GGUF_TYPE_UINT8) {
+                throw std::runtime_error("invalid embedded MTP container");
+            }
+            const auto * blob = gguf_get_arr_data(metadata, embedded_key);
+            const auto blob_size = gguf_get_arr_n(metadata, embedded_key);
+            gguf_init_params draft_params = { true, &draft_ctx };
+            gguf_context_ptr draft(gguf_init_from_buffer(blob, blob_size, draft_params));
+            if (!draft || gguf_get_n_tensors(draft.get()) != (qwen4op_dflash ? 81 : 32) || !draft_ctx) {
+                if (draft_ctx) ggml_free(draft_ctx);
+                throw std::runtime_error("invalid embedded MTP metadata");
+            }
+            qwen4op_container_metadata = std::move(metadata_ptr);
+            metadata_ptr = std::move(draft);
+            metadata = metadata_ptr.get();
+        }
+
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+        if (qwen4op_container && arch_name != (qwen4op_dflash ? "dflash" : "qwen4exp")) {
+            throw std::runtime_error("embedded MTP container requires qwen4exp");
+        }
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
+        if (draft_ctx) contexts.emplace_back(draft_ctx);
 
         // Save tensors data offset of the main file.
         // For subsidiary files, `meta` tensor data offset must not be used,
         // so we build a unified tensors index for weights.
-        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+        for (ggml_tensor * cur = ggml_get_first_tensor(qwen4op_draft ? draft_ctx : ctx); cur; cur = ggml_get_next_tensor(qwen4op_draft ? draft_ctx : ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            if (qwen4op_container && !qwen4op_draft && tensor_name.compare(0, 8, "qwen4op.") == 0) {
+                if (tensor_name.compare(0, 16, "qwen4op.padding.") != 0 &&
+                    tensor_name.compare(0, 12, "qwen4op.mtp.") != 0 &&
+                    tensor_name.compare(0, 15, "qwen4op.dflash.") != 0 &&
+                    tensor_name.compare(0, 12, "qwen4op.qkv.") != 0) {
+                    throw std::runtime_error(format("unknown embedded tensor '%s'", tensor_name.c_str()));
+                }
+                continue;
+            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
             }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            if (qwen4op_draft) {
+                const std::string packed_name = std::string(qwen4op_dflash ? "qwen4op.dflash." : "qwen4op.mtp.") + tensor_name;
+                ggml_tensor * packed = ggml_get_tensor(ctx, packed_name.c_str());
+                if (!packed || packed->type != cur->type || !ggml_are_same_shape(packed, cur) || ggml_nbytes(packed) != ggml_nbytes(cur)) {
+                    throw std::runtime_error(format("embedded MTP tensor mismatch: %s", tensor_name.c_str()));
+                }
+                llama_tensor_weight weight(files.back().get(), 0, physical_metadata, packed);
+                weight.tensor = cur;
+                weights_map.emplace(tensor_name, weight);
+            } else {
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            }
+        }
+        // The container also carries the validated packed QKV overlay. Preserve
+        // the same substitutions as the separate-file loader, without exposing
+        // the physical namespace to model code.
+        if (qwen4op_container && !qwen4op_draft) {
+            int replaced = 0;
+            int packs = 0;
+            for (int layer = 3; layer < 40; layer += 4) {
+                const std::string stem = "blk." + std::to_string(layer) + ".attn_";
+                const std::string name = stem + "qkv.weight";
+                const std::string packed_name = "qwen4op.qkv." + name;
+                ggml_tensor * packed = ggml_get_tensor(ctx, packed_name.c_str());
+                if (!packed || weights_map.find(name) != weights_map.end() || packed->type != GGML_TYPE_Q4_K ||
+                    packed->ne[0] != 2048 || (packed->ne[1] != 8704 && packed->ne[1] != 9216) || !ggml_is_matrix(packed)) {
+                    throw std::runtime_error(format("invalid embedded QKV tensor '%s'", packed_name.c_str()));
+                }
+                for (int part = 0; part < (packed->ne[1] == 9216 ? 3 : 2); ++part) {
+                    const auto original = weights_map.find(stem + "qkv"[part] + ".weight");
+                    if (original == weights_map.end() || original->second.idx != 0) {
+                        throw std::runtime_error("embedded QKV pack lacks an original projection");
+                    }
+                    const auto * tensor = original->second.tensor;
+                    if (tensor->type != GGML_TYPE_Q4_K || !ggml_is_matrix(tensor) ||
+                        tensor->ne[0] != 2048 || tensor->ne[1] != (part == 0 ? 8192 : 512)) {
+                        throw std::runtime_error("embedded QKV projection has an incompatible layout");
+                    }
+                    n_elements -= ggml_nelements(tensor);
+                    n_bytes -= ggml_nbytes(tensor);
+                    weights_map.erase(original);
+                    ++replaced;
+                }
+                llama_tensor_weight weight(files.back().get(), 0, physical_metadata, packed);
+                ggml_set_name(packed, name.c_str());
+                n_elements += ggml_nelements(packed);
+                n_bytes += ggml_nbytes(packed);
+                weights_map.emplace(name, weight);
+                ++packs;
+            }
+            if (packs != 10 || replaced != 24) {
+                throw std::runtime_error("embedded QKV pack must replace exactly 24 projections");
+            }
+            LLAMA_LOG_INFO("%s: embedded QKV: %d packs, %d replaced projections\n", __func__, packs, replaced);
         }
         auto paths = splits;
         uint16_t n_split = 0;
