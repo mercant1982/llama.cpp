@@ -12413,10 +12413,14 @@ static void ggml_compute_forward_internal_saxpy(
 
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
+#include "graph-cpu.inc"
+
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { qsa_compact_index_op, qsa_graph_indices_cpu },
+    { qsa_compact_mask_op, qsa_graph_mask_cpu },
     { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
 };
 

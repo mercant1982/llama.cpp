@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
+#include "graph-layout.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
@@ -749,8 +750,12 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+        if (compact_desc) {
+            mctx->set_compact_kpool(compact_desc, tail_idxs, new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
+        } else {
+            mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+                                  ubatch, new_pool_pos);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -769,6 +774,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= (compact_desc != nullptr) == (compact_capable && mctx->can_compact_kpool(params.ubatch));
 
         return res;
     }
@@ -794,6 +800,8 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+    ggml_tensor * compact_desc  = nullptr;
+    bool compact_capable = false;
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
@@ -822,14 +830,45 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
-    ggml_set_input(inp->tail_idxs);
+    inp->n_pool = n_pool;
+    // The KV-only MTP block persists fresh pooled keys but never selects keys for a query.
+    // GGML's buffer reservation for a graph leaf without consumers need not grow with that leaf.
+    if (!(qwen4_mtp_cache_only(cparams, n_outputs) && hparams.dsv4_compress_ratios[hparams.n_layer()] > 0)) {
+        static const bool compact_enabled = [] {
+            const char * flag = std::getenv("QWEN4OP_QSA_COMPACT_DEVICE");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (compact_enabled && kpool == qsa_compact_pools::width && n_pool >= 65000 &&
+                n_tokens <= qsa_compact_pools::token_limit && model.n_gpu_layers() > hparams.n_layer_all) {
+            ggml_backend_dev_t dev = model.dev_layer(0);
+            bool colocated = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            for (int il = 1; colocated && il < hparams.n_layer_all; ++il) {
+                colocated = model.dev_layer(il) == dev;
+            }
+            if (colocated) {
+                const auto compact = qsa_graph_expand(ctx0, n_pool, n_tokens);
+                ggml_tensor * indices = compact.members->view_src;
+                inp->compact_capable = ggml_backend_dev_supports_op(dev, indices) && ggml_backend_dev_supports_op(dev, compact.mask);
+                if (inp->compact_capable && mctx_hyb->can_compact_kpool(ubatch)) {
+                    inp->compact_desc = compact.descriptor;
+                    inp->pool_cells = compact.representatives;
+                    inp->pool_idxs = compact.members;
+                    inp->pool_mask = compact.mask;
+                    cb(indices, "qsa_compact_indices", 0);
+                    cb(inp->pool_mask, "qsa_compact_mask", 0);
+                }
+            }
+        }
+        if (!inp->compact_desc) {
+            inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+            inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+            inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+            ggml_set_input(inp->pool_cells);
+            ggml_set_input(inp->pool_idxs);
+            ggml_set_input(inp->pool_mask);
+        }
+        inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+        ggml_set_input(inp->tail_idxs);
 
         // set_input fills every selection tensor in the ordinary graph.
         ggml_build_forward_expand(gf, inp->pool_cells);
@@ -876,28 +915,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
-    // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
+    // Pooling precedes norm and rotation, so the raw key gets neither.
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+    ggml_tensor * cache_row = k_raw;
+    if (!mctx_hyb->uses_ordinal_pools()) {
+        ggml_tensor * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+        cache_row = ggml_concat(ctx0, k_raw, pzero, 0);
+    }
+    ggml_tensor * packed = ggml_reshape_3d(ctx0, cache_row, cache_row->ne[0], 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    static const bool fused_mean = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_FUSED_POOL_MEAN");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    ggml_tensor * mean = fused_mean && mctx_hyb->uses_ordinal_pools() ?
+        kpool_cache.mean_key_gate(inp_kpool->new_pool_idxs, model.dev_layer(il)) : nullptr;
+    if (!mean) {
+        // pool only the blocks this ubatch completes or regroups
+        ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        mean = pooled_new;
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+    ggml_tensor * pooled_new = mean;
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
@@ -923,7 +976,44 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = nullptr;
+    static const bool direct = [] {
+        const char * v = std::getenv("QWEN4OP_QSA_DIRECT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool direct_shape = [] {
+        const char * flag = std::getenv("QWEN4OP_QSA_SCAN_SHAPE");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (direct && direct_shape && inp_kpool->compact_desc && mctx_hyb->uses_ordinal_pools() &&
+            n_tokens <= 4 && idx_dim == 128 && n_idx_h == 4) {
+        static char shape_id[] = "qwen4op_qsa_decode_scan_shape_v1";
+        ggml_tensor * args[] = {q, stored, weights, inp_kpool->compact_desc};
+        auto * candidate = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_pool, n_tokens, 1, 1,
+                                         args, 4, nullptr, 1, shape_id);
+        auto * dev = model.dev_layer(il);
+        if (dev && ggml_backend_dev_supports_op(dev, candidate)) {
+            score = candidate;
+        }
+    }
+    if (!score && direct && n_tokens <= 4 && idx_dim == 128 && n_idx_h == 4) {
+        // Read from the actual scatter result. This dependency also keeps its aliased storage
+        // live and correctly ordered during graph capture/reuse, including a partial final pool.
+        static char op_id[] = "qwen4op_qsa_decode_scan_v1";
+        ggml_tensor * args[] = {q, stored, weights, inp_kpool->pool_mask, inp_kpool->pool_cells};
+        ggml_tensor * candidate = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_pool, n_tokens, 1, 1,
+                args, 5, nullptr, 1, op_id);
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev && ggml_backend_dev_supports_op(dev, candidate)) {
+            score = candidate;
+        }
+    }
+    if (!score) {
+        ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+        cb(pooled, "indexer_k", il);
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
