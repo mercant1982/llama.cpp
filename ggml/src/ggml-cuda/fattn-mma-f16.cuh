@@ -2221,6 +2221,12 @@ static bool ggml_cuda_fattn_mma_f16_fused_q_supported(
         const bool use_sparse, const bool use_logit_softcap) {
     const bool q_K = ggml_cuda_fattn_mma_fused_type_supported(K->type);
     const bool q_V = ggml_cuda_fattn_mma_fused_type_supported(V->type);
+    if (K->type == GGML_TYPE_NVFP4 || V->type == GGML_TYPE_NVFP4) {
+        // Qwen4's 256-dimensional heads use full 64-value NVFP4 blocks in each staged tile.
+        if (K->type != V->type || DKQ != 256 || DV != 256 || ncols2 != 8 || use_logit_softcap) {
+            return false;
+        }
+    }
     // The launch grid is pinned to the unfused instance's occupancy (occ_kernel in launch_fattn): the fused staging smem changes
     // blocks/SM, and an unpinned grid moves the stream-K seams (partial-combine order) at the sparse-512 cells.
     // The dense arms must stay exclusive with the sparse one: a sparse op's nstages would otherwise satisfy the
@@ -2255,6 +2261,12 @@ static bool ggml_cuda_fattn_mma_f16_fused_q_supported(
       flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, true, V_is_K_view, use_sparse, type_K, type_V, KQ, VQ> }
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool V_is_K_view, bool use_sparse>
 static fattn_kernel_t ggml_cuda_fattn_mma_f16_fused_kernel_pick(const int fused_K, const int fused_V, const bool use_logit_softcap) {
+    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8) {
+        if (fused_K == FATTN_MMA_FUSED_NVFP4 && fused_V == FATTN_MMA_FUSED_NVFP4) {
+            GGML_ASSERT(!use_logit_softcap);
+            return FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_NVFP4, FATTN_MMA_FUSED_NVFP4);
+        }
+    }
     // Per-side q8_0/q4_0/f8_e4m3 dequant combinations (K x V), indexed by fused_K/V - 1; the softcap-free table serves
     // the sparse calls and the dense softcap-free ncols2 = 2/4 cells (see fused_q_supported).
     if constexpr (use_sparse || ncols2 != 8) {

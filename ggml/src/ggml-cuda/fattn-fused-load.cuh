@@ -17,22 +17,27 @@ constexpr int FATTN_MMA_FUSED_NONE = 0;
 constexpr int FATTN_MMA_FUSED_Q8_0 = 1;
 constexpr int FATTN_MMA_FUSED_Q4_0 = 2;
 constexpr int FATTN_MMA_FUSED_F8_E4M3 = 3;
-// All three block types cover 32 values per block; f8_e4m3 is 1 B/value, its cache scale applied outside the FA op.
+constexpr int FATTN_MMA_FUSED_NVFP4 = 4;
+// The staging size calculations use units of 32 values. NVFP4 tiles contain
+// full 64-value blocks, with four independent scales per block.
 constexpr int FATTN_MMA_Q8_0_BLOCK_BYTES = 34;
 constexpr int FATTN_MMA_Q4_0_BLOCK_BYTES = 18;
 constexpr int FATTN_MMA_F8_E4M3_BLOCK_BYTES = 32;
+constexpr int FATTN_MMA_NVFP4_UNIT_BYTES = sizeof(block_nvfp4) / 2;
 // Staging row bytes per fused type, single source of truth for the load / dequant / alloc-predictor sites.
 static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_block_bytes(const int fused) {
     return fused == FATTN_MMA_FUSED_Q4_0 ? FATTN_MMA_Q4_0_BLOCK_BYTES :
+           fused == FATTN_MMA_FUSED_NVFP4 ? FATTN_MMA_NVFP4_UNIT_BYTES :
            fused == FATTN_MMA_FUSED_F8_E4M3 ? FATTN_MMA_F8_E4M3_BLOCK_BYTES : FATTN_MMA_Q8_0_BLOCK_BYTES;
 }
 // Maps a cache type to its fused kernel template arg (the gate rejects anything else up front).
 static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_type_from_ggml(const ggml_type type) {
     return type == GGML_TYPE_Q4_0 ? FATTN_MMA_FUSED_Q4_0 :
+           type == GGML_TYPE_NVFP4 ? FATTN_MMA_FUSED_NVFP4 :
            type == GGML_TYPE_F8_E4M3 ? FATTN_MMA_FUSED_F8_E4M3 : FATTN_MMA_FUSED_Q8_0;
 }
 static bool ggml_cuda_fattn_mma_fused_type_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F8_E4M3;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_NVFP4;
 }
 // Pipelined fused staging: two half-chunks in two slots, same total bytes as one chunk slot (smem and alloc predictor unchanged).
 // The half-chunk row must be whole blocks and 16 B aligned: 8 B cp.async staging (q8_0/q4_0) measured slower than the wait it hides.
@@ -63,10 +68,12 @@ static __device__ __forceinline__ char * flash_attn_ext_f16_stage(half * const _
 struct fattn_src_q8_0 {};
 struct fattn_src_q4_0 {};
 struct fattn_src_f8_e4m3 {};
+struct fattn_src_nvfp4 {};
 template <int fused> struct fattn_src_of;
 template <> struct fattn_src_of<FATTN_MMA_FUSED_Q8_0>    { using type = fattn_src_q8_0; };
 template <> struct fattn_src_of<FATTN_MMA_FUSED_Q4_0>    { using type = fattn_src_q4_0; };
 template <> struct fattn_src_of<FATTN_MMA_FUSED_F8_E4M3> { using type = fattn_src_f8_e4m3; };
+template <> struct fattn_src_of<FATTN_MMA_FUSED_NVFP4> { using type = fattn_src_nvfp4; };
 
 namespace fattn_fused_detail {
 // Loads a tile of raw quantized data into the shared memory staging area, to be dequantized into an f16 tile once arrived.
@@ -251,6 +258,41 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_as
                     fattn_f8x2_to_half2((uint16_t) w.w), fattn_f8x2_to_half2((uint16_t) (w.w >> 16))};
                 ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + 2*v + 0)*4, i), lo);
                 ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + 2*v + 1)*4, i), hi);
+            }
+        }
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check,
+          bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check,
+        use_sparse, KV_indirection, use_swizzle, fattn_src_nvfp4, half2> {
+    static_assert(use_cp_async && J % QK_NVFP4 == 0, "NVFP4 staging requires aligned 64-value blocks");
+
+    static __device__ __forceinline__ void stage(
+            const char * const __restrict__ KV, char * const __restrict__ stage, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        fattn_fused_detail::stage<J / 2, FATTN_MMA_NVFP4_UNIT_BYTES, nwarps, I, use_sparse, KV_indirection>(
+            KV, stage, stride_KV, k_VKQ_0, i_sup, indices);
+    }
+
+    static __device__ __forceinline__ void dequant(
+            const char * const __restrict__ stage, half2 * const __restrict__ tile, const int blk_off = 0) {
+        constexpr int row_bytes = (J / QK_NVFP4) * sizeof(block_nvfp4);
+        constexpr int subblocks = J / QK_NVFP4_SUB;
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+        for (int u = tid; u < I * subblocks; u += nwarps * warp_size) {
+            const int row = u / subblocks;
+            const int sub = u % subblocks;
+            const char * const blocks = stage + row * row_bytes;
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+                alignas(16) half values[8];
+                const int start = sub * QK_NVFP4_SUB + group * 8;
+                dequantize_V_nvfp4<half, 4>(blocks, values, start);
+                dequantize_V_nvfp4<half, 4>(blocks, values + 4, start + 4);
+                const int tile_offset = row * stride_tile + (4 * blk_off + 2 * sub + group) * 4;
+                ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, tile_offset, row), values);
             }
         }
     }
