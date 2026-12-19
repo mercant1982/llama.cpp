@@ -445,9 +445,14 @@ void get_rows_cuda(
 
 template<int width>
 static __global__ void qwen4op_gather_narrow(
-        const float * GGML_CUDA_RESTRICT src,
-        const int32_t * GGML_CUDA_RESTRICT index,
-        float * GGML_CUDA_RESTRICT dst, int rows) {
+        const float * src_ptr,
+        const int32_t * index_ptr,
+        float * dst_ptr, int rows) {
+    // Keep architecture-dependent qualifiers out of the nvcc host stub signature.
+    const float * GGML_CUDA_RESTRICT src = src_ptr;
+    const int32_t * GGML_CUDA_RESTRICT index = index_ptr;
+    float * GGML_CUDA_RESTRICT dst = dst_ptr;
+
     ggml_cuda_pdl_sync();
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < rows) {

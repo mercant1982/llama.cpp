@@ -2486,10 +2486,16 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 template <typename T, int rows_per_block, int cols_per_block, int nwarps>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f_hc_up_mix_pdl(
-        const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, const float * GGML_CUDA_RESTRICT normalized, float * GGML_CUDA_RESTRICT dst,
+        const T * x_ptr, const float * y_ptr, const float * normalized_ptr, float * dst_ptr,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    // Keep architecture-dependent qualifiers out of the nvcc host stub signature.
+    const T * GGML_CUDA_RESTRICT x = x_ptr;
+    const float * GGML_CUDA_RESTRICT y = y_ptr;
+    const float * GGML_CUDA_RESTRICT normalized = normalized_ptr;
+    float * GGML_CUDA_RESTRICT dst = dst_ptr;
+
 // TODO: handle this in a consistent and simpler way after AMD MFMA support has been added
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #if defined(AMD_WMMA_AVAILABLE)
